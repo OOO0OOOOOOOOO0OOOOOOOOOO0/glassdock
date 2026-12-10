@@ -1,0 +1,7 @@
+# Build artifacts Rust / Tauri
+src-tauri/target/
+*.pdb
+
+# OS / éditeur
+.DS_Store
+Thumbs.db
