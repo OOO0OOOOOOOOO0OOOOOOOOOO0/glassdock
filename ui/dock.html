@@ -1,0 +1,24 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"><title>Dock</title></head>
+<body><div class="dock" id="dock"></div>
+<script>
+const { invoke } = window.__TAURI__.core, { listen } = window.__TAURI__.event;
+const dock = document.getElementById('dock');
+const hue = s => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
+async function render() {
+  const items = await invoke('get_pinned');
+  dock.innerHTML = '';
+  for (const it of items) {
+    const b = document.createElement('button');
+    b.className = 'tile';
+    b.title = it.name + ' (clic droit : retirer)';
+    b.textContent = [...it.name][0].toUpperCase();
+    const h = hue(it.name);
+    b.style.background = `linear-gradient(145deg,hsla(${h},55%,62%,.8),hsla(${h},55%,36%,.8))`;
+    b.onclick = () => invoke('launch', { path: it.path });
+    b.oncontextmenu = e => { e.preventDefault(); invoke('unpin', { path: it.path }); };
+    dock.append(b);
+  }
+}
+render();
+listen('pinned-changed', render);
+</script></body></html>
