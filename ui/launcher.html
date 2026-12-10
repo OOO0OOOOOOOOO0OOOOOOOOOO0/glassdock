@@ -1,0 +1,41 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"><title>Lanceur</title></head>
+<body><div class="box">
+  <input id="q" placeholder="Rechercher une application ou un fichier" autocomplete="off" spellcheck="false">
+  <ul id="res"></ul>
+  <p class="hint">Entrée : ouvrir. Ctrl+Entrée : épingler au dock. Échap : fermer. :quit pour quitter.</p>
+</div>
+<script>
+const { invoke } = window.__TAURI__.core;
+const q = document.getElementById('q'), res = document.getElementById('res');
+const kinds = { app: 'Application', file: 'Fichier', folder: 'Dossier', cmd: 'Commande' };
+let items = [], sel = 0, seq = 0;
+function draw() {
+  res.innerHTML = '';
+  items.forEach((it, i) => {
+    const li = document.createElement('li');
+    li.className = i === sel ? 'on' : '';
+    const n = document.createElement('span'); n.className = 'n'; n.textContent = it.name;
+    const k = document.createElement('span'); k.className = 'k'; k.textContent = kinds[it.kind] || '';
+    li.append(n, k);
+    li.onclick = () => invoke('launch', { path: it.path });
+    res.append(li);
+  });
+}
+async function run() {
+  const my = ++seq;
+  const r = await invoke('search', { q: q.value });
+  if (my !== seq) return;
+  items = r; sel = 0; draw();
+}
+q.addEventListener('input', run);
+q.addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown') { sel = Math.min(sel + 1, items.length - 1); draw(); e.preventDefault(); }
+  else if (e.key === 'ArrowUp') { sel = Math.max(sel - 1, 0); draw(); e.preventDefault(); }
+  else if (e.key === 'Escape') invoke('hide_launcher');
+  else if (e.key === 'Enter' && items[sel]) {
+    if (e.ctrlKey && items[sel].kind === 'app') { invoke('pin', { item: items[sel] }); invoke('hide_launcher'); }
+    else invoke('launch', { path: items[sel].path });
+  }
+});
+window.addEventListener('focus', () => { q.value = ''; items = []; draw(); q.focus(); });
+</script></body></html>
