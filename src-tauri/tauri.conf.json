@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "GlassDock",
+  "version": "0.1.0",
+  "identifier": "dev.glassdock.app",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "security": { "csp": null },
+    "windows": [
+      {
+        "label": "dock", "url": "dock.html",
+        "width": 340, "height": 84,
+        "decorations": false, "transparent": true, "shadow": false,
+        "alwaysOnTop": true, "skipTaskbar": true, "resizable": false, "focus": false,
+        "windowEffects": { "effects": ["acrylic"], "color": [16, 18, 26, 110] }
+      },
+      {
+        "label": "launcher", "url": "launcher.html",
+        "width": 680, "height": 440, "center": true, "visible": false,
+        "decorations": false, "transparent": true, "shadow": false,
+        "alwaysOnTop": true, "skipTaskbar": true, "resizable": false,
+        "windowEffects": { "effects": ["acrylic"], "color": [16, 18, 26, 110] }
+      }
+    ]
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}
