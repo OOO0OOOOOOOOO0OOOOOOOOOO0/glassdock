@@ -1,0 +1,27 @@
+:root{--text:#f3f5f9;--dim:rgba(243,245,249,.6);--edge:rgba(255,255,255,.16);--hover:rgba(255,255,255,.10);--sel:rgba(140,203,255,.24);--focus:#8ccbff}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:transparent;overflow:hidden;color:var(--text);user-select:none;
+  font:14px/1.3 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+body{border:1px solid var(--edge)}
+button{font:inherit;color:inherit;background:none;border:0}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+
+/* Dock */
+.dock{display:flex;align-items:center;justify-content:center;gap:8px;height:100%;padding:0 14px}
+.tile{width:52px;height:52px;border-radius:14px;border:1px solid var(--edge);font-size:22px;font-weight:600;
+  color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.35);transition:transform .12s}
+.tile:hover{transform:translateY(-4px)}
+
+/* Lanceur */
+.box{display:flex;flex-direction:column;height:100%}
+#q{width:100%;padding:20px 24px;font:inherit;font-size:20px;color:var(--text);background:transparent;border:0;
+  border-bottom:1px solid var(--edge);outline:none}
+#q::placeholder{color:var(--dim)}
+#res{list-style:none;padding:8px;flex:1;overflow:hidden}
+#res li{display:flex;justify-content:space-between;gap:16px;align-items:center;height:42px;padding:0 16px;border-radius:10px}
+#res li:hover{background:var(--hover)}
+#res li.on{background:var(--sel)}
+#res .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#res .k{color:var(--dim);font-size:12px;flex:none}
+.hint{padding:10px 24px;color:var(--dim);font-size:12px;border-top:1px solid var(--edge)}
+@media (prefers-reduced-motion:reduce){.tile{transition:none}}
