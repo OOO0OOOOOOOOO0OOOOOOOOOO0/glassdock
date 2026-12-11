@@ -1,26 +1,65 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "GlassDock",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "dev.glassdock.app",
-  "build": { "frontendDist": "../ui" },
+  "build": {
+    "frontendDist": "../ui"
+  },
   "app": {
     "withGlobalTauri": true,
-    "security": { "csp": null },
+    "security": {
+      "csp": null
+    },
     "windows": [
       {
-        "label": "dock", "url": "dock.html",
-        "width": 480, "height": 58, "visible": false,
-        "decorations": false, "transparent": true, "shadow": false,
-        "alwaysOnTop": true, "skipTaskbar": true, "resizable": false, "focus": false
+        "label": "dock",
+        "url": "dock.html",
+        "width": 480,
+        "height": 78,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "focus": false
       },
       {
-        "label": "launcher", "url": "launcher.html",
-        "width": 680, "height": 440, "center": true, "visible": false,
-        "decorations": false, "transparent": true, "shadow": false,
-        "alwaysOnTop": true, "skipTaskbar": true, "resizable": false
+        "label": "launcher",
+        "url": "launcher.html",
+        "width": 680,
+        "height": 440,
+        "center": true,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false
+      },
+      {
+        "label": "fx",
+        "url": "fx.html",
+        "width": 200,
+        "height": 200,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "focus": false
       }
     ]
   },
-  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.ico"
+    ]
+  }
 }

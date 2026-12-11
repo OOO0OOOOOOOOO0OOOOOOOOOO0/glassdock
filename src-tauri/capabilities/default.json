@@ -1,5 +1,11 @@
 {
   "identifier": "default",
-  "windows": ["dock", "launcher"],
-  "permissions": ["core:default"]
+  "windows": [
+    "dock",
+    "launcher",
+    "fx"
+  ],
+  "permissions": [
+    "core:default"
+  ]
 }

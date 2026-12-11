@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use windows::core::{s, w, BOOL};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -58,6 +58,23 @@ pub fn apply_blur(h: HWND, mode: &str, tint: [u8; 4]) {
             size: std::mem::size_of::<AccentPolicy>(),
         };
         let _ = swca(h, &mut data);
+    }
+}
+
+/// Coins arrondis par région, rayon libre (style macOS, ~18 px). Désactive les coins DWM.
+pub fn round_region(h: HWND, w: i32, hgt: i32, radius: i32) {
+    unsafe {
+        let pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+        let none: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &none as *const _ as *const c_void, 4);
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, hgt + 1, radius * 2, radius * 2);
+        SetWindowRgn(h, Some(rgn), true);
     }
 }
 

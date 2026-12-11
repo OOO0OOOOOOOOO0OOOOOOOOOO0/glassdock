@@ -1,106 +1,208 @@
 <!doctype html><html lang="fr"><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"><title>Dock</title></head>
 <body>
 <div class="dock" id="dock">
-  <button class="sys" id="start" title="Démarrer (clic droit : menu GlassDock)">
-    <svg viewBox="0 0 24 24"><g fill="currentColor"><circle cx="5" cy="5" r="2"/><circle cx="12" cy="5" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="12" cy="19" r="2"/><circle cx="19" cy="19" r="2"/></g></svg>
-  </button>
-  <button class="sys" id="search" title="Rechercher (Alt+Espace)">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg>
-  </button>
-  <div class="sep"></div>
   <div class="apps" id="apps"></div>
-  <div class="sep"></div>
-  <button class="sys" id="quick" title="Paramètres rapides : réseau, son, batterie (Win+A)">
-    <svg viewBox="0 0 32 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 9a11 11 0 0 1 14 0M4.8 12.3a7 7 0 0 1 8.4 0M7.6 15.6a3 3 0 0 1 2.8 0"/><circle cx="9" cy="19" r=".6" fill="currentColor"/><path d="M20 10h2.5l3.5-3v12l-3.5-3H20z"/><path d="M28.5 9.5a4.5 4.5 0 0 1 0 7"/></svg>
-  </button>
-  <button class="clock" id="clock" title="Notifications et calendrier (Win+N)"><span id="time"></span><span id="date"></span></button>
-  <button class="peek" id="desktop" title="Afficher le bureau"></button>
+  <div class="sep" id="sep-min"></div>
+  <div class="apps" id="mins"></div>
+  <button class="tile" id="trash" title="Corbeille"><span class="ic"></span></button>
+  <div class="sep" id="sep-clock"></div>
+  <button class="clock" id="clock" title="Notifications et calendrier (Win+N) — clic droit : paramètres rapides"><span id="time"></span><span id="date"></span></button>
 </div>
 <script>
-const { invoke } = window.__TAURI__.core, { listen } = window.__TAURI__.event;
-const dock = document.getElementById('dock'), apps = document.getElementById('apps');
-const els = new Map();
-let items = [];
+const { invoke } = window.__TAURI__.core, { listen, emitTo } = window.__TAURI__.event;
+const $ = id => document.getElementById(id);
+const dock = $('dock'), apps = $('apps'), mins = $('mins');
+const els = new Map(), minEls = new Map();
+let S = { genie: true, genie_ms: 560, icon_size: 52, show_clock: true, show_trash: true, show_minimized: true };
+let state = { apps: [], minimized: [], trash: null, launchpad: {} };
 
 document.addEventListener('contextmenu', e => e.preventDefault());
 document.addEventListener('mousedown', e => { if (e.button === 1) e.preventDefault(); }); // pas d'autoscroll
-
-const hue = s => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
-const $ = id => document.getElementById(id);
-$('start').onclick = () => invoke('shell_action', { action: 'start' });
-$('start').oncontextmenu = () => invoke('shell_action', { action: 'menu' });
-$('search').onclick = () => invoke('shell_action', { action: 'launcher' });
-$('quick').onclick = () => invoke('shell_action', { action: 'quick' });
-$('clock').onclick = () => invoke('shell_action', { action: 'notif' });
-$('desktop').onclick = () => invoke('shell_action', { action: 'desktop' });
-dock.oncontextmenu = e => { if (e.target === dock || e.target.classList.contains('sep')) invoke('shell_action', { action: 'menu' }); };
+dock.oncontextmenu = e => { if (e.target === dock || e.target.classList.contains('sep') || e.target.classList.contains('apps')) invoke('shell_action', { action: 'menu' }); };
 
 // ---- Horloge
+const clock = $('clock');
 function tick() {
   const d = new Date();
   $('time').textContent = d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-  $('date').textContent = d.toLocaleDateString('fr-FR');
+  $('date').textContent = d.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' });
 }
 tick(); setInterval(tick, 1000);
+clock.onclick = () => invoke('shell_action', { action: 'notif' });
+clock.oncontextmenu = e => { e.stopPropagation(); invoke('shell_action', { action: 'quick' }); };
 
-// ---- Icônes d'applis (mise à jour incrémentale : pas de clignotement)
-function setIcon(b, it) {
-  if (b._icon === it.icon && b._name === it.name) return;
-  b._icon = it.icon; b._name = it.name;
-  const ic = b.querySelector('.ic');
+// ---- Icônes
+const hue = s => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
+const LAUNCHPAD_SVG = `<svg viewBox="0 0 100 100"><defs><linearGradient id="lp" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5b6170"/><stop offset="1" stop-color="#2a2d36"/></linearGradient></defs>
+  <rect x="2" y="2" width="96" height="96" rx="22" fill="url(#lp)"/>${[0,1,2].map(r => [0,1,2].map(c =>
+  `<rect x="${20 + c * 22}" y="${20 + r * 22}" width="16" height="16" rx="4" fill="hsl(${(r * 3 + c) * 40},80%,62%)"/>`).join('')).join('')}</svg>`;
+const TRASH_SVG = full => `<svg viewBox="0 0 100 100"><defs><linearGradient id="tr${full ? 1 : 0}" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#d9dce3"/><stop offset=".5" stop-color="#f6f7f9"/><stop offset="1" stop-color="#c9ccd4"/></linearGradient></defs>
+  ${full ? '<path d="M30 22 46 10l14 8 12-4 2 12H28z" fill="#e8e3d4" stroke="#b9b39f"/>' : ''}
+  <path d="M22 24h56l-6 66a6 6 0 0 1-6 5H34a6 6 0 0 1-6-5z" fill="url(#tr${full ? 1 : 0})" stroke="#9fa3ad" stroke-width="1.5"/>
+  ${[34, 44, 56, 66].map(x => `<path d="M${x} 32 ${x + (x - 50) * .08} 86" stroke="#a7abb4" stroke-width="2"/>`).join('')}
+  <ellipse cx="50" cy="24" rx="29" ry="5" fill="#b8bcc5" stroke="#8f939d"/></svg>`;
+
+/** Remplit `ic` : icône macOS (déjà carrée arrondie), icône Windows (posée sur une plaque), SVG ou lettre. */
+function setIcon(ic, icon, name, fallbackSvg) {
+  const key = JSON.stringify([icon && icon.url, icon && icon.mac, name, fallbackSvg || '']);
+  if (ic._key === key) return;
+  ic._key = key;
+  ic.classList.remove('plate', 'letter');
+  ic.style.background = '';
   ic.innerHTML = '';
-  if (it.icon) {
-    const img = document.createElement('img');
-    img.src = it.icon; img.draggable = false; img.alt = '';
+  if (icon && icon.url) {
+    const img = new Image();
+    img.src = icon.url; img.draggable = false; img.alt = '';
     ic.append(img);
-    ic.style.background = '';
-    ic.classList.remove('letter');
+    if (!icon.mac) ic.classList.add('plate');
+  } else if (fallbackSvg) {
+    ic.innerHTML = fallbackSvg;
   } else {
-    const h = hue(it.name);
-    ic.textContent = ([...it.name][0] || '?').toUpperCase();
+    const h = hue(name || '?');
+    ic.textContent = ([...(name || '?')][0] || '?').toUpperCase();
     ic.classList.add('letter');
-    ic.style.background = `linear-gradient(145deg,hsla(${h},55%,62%,.9),hsla(${h},55%,36%,.9))`;
+    ic.style.background = `linear-gradient(160deg,hsl(${h},62%,62%),hsl(${(h + 25) % 360},58%,40%))`;
   }
 }
+
+// ---- Tuiles d'applis
+function makeTile(cls) {
+  const b = document.createElement('button');
+  b.className = 'tile' + (cls ? ' ' + cls : '');
+  b.innerHTML = '<span class="ic"></span><span class="dot"></span>';
+  return b;
+}
+
+const launchpad = makeTile('launchpad');
+launchpad.title = 'Lanceur (Alt+Espace) — clic droit : menu GlassDock';
+launchpad.onclick = () => { bounceOnce(launchpad); invoke('shell_action', { action: 'launcher' }); };
+launchpad.oncontextmenu = e => { e.stopPropagation(); invoke('shell_action', { action: 'menu' }); };
 
 function tileFor(it) {
   let b = els.get(it.id);
   if (!b) {
-    b = document.createElement('button');
-    b.className = 'tile';
-    b.innerHTML = '<span class="ic"></span><span class="dot"></span>';
+    b = makeTile();
     b.addEventListener('click', () => {
       if (b._dragged) { b._dragged = false; return; }
-      invoke('activate_item', { id: b.dataset.id });
+      const cur = state.apps.find(a => a.id === b.dataset.id);
+      if (cur && !cur.windows.length) launching(b);
+      invoke('activate_item', { id: b.dataset.id }).then(h => { if (h) restoreWithGenie(h); });
     });
-    b.addEventListener('auxclick', e => { if (e.button === 1) invoke('new_instance', { id: b.dataset.id }); });
+    b.addEventListener('auxclick', e => { if (e.button === 1) { launching(b); invoke('new_instance', { id: b.dataset.id }); } });
     b.addEventListener('contextmenu', e => { e.stopPropagation(); invoke('item_menu', { id: b.dataset.id }); });
     enableDrag(b);
     els.set(it.id, b);
   }
   b.dataset.id = it.id;
   b._pinned = it.pinned;
-  setIcon(b, it);
+  setIcon(b.querySelector('.ic'), it.icon, it.name);
   const n = it.windows.length;
   b.classList.toggle('running', n > 0);
   b.classList.toggle('active', it.active);
-  b.classList.toggle('multi', n > 1);
+  if (n > 0 && b._n === 0) b.classList.remove('bounce');
+  b._n = n;
   b.title = it.name + (n === 1 && it.windows[0].title && it.windows[0].title !== it.name ? '\n' + it.windows[0].title
     : n > 1 ? `\n${n} fenêtres` : '');
   return b;
 }
 
-function render(list) {
-  items = list;
-  const keep = new Set(list.map(i => i.id));
+// Rebond au lancement (comme macOS), jusqu'à ce que l'appli ouvre une fenêtre (8 s max).
+function launching(b) {
+  b._n = 0;
+  b.classList.add('bounce');
+  clearTimeout(b._bt);
+  b._bt = setTimeout(() => b.classList.remove('bounce'), 8000);
+}
+function bounceOnce(b) {
+  b.classList.remove('bounce1'); void b.offsetWidth; b.classList.add('bounce1');
+}
+
+// ---- Fenêtres réduites (vignettes)
+function minFor(m) {
+  let b = minEls.get(m.hwnd);
+  if (!b) {
+    b = document.createElement('button');
+    b.className = 'tile min';
+    b.innerHTML = '<span class="thumb"></span><span class="badge ic"></span>';
+    b.onclick = () => restoreWithGenie(m.hwnd);
+    b.oncontextmenu = e => { e.stopPropagation(); invoke('minimized_menu', { hwnd: m.hwnd }); };
+    minEls.set(m.hwnd, b);
+  }
+  b.title = m.title;
+  const th = b.querySelector('.thumb');
+  if (th._src !== m.thumb) {
+    th._src = m.thumb;
+    th.innerHTML = '';
+    if (m.thumb) { const img = new Image(); img.src = m.thumb; img.draggable = false; th.append(img); }
+    b.classList.toggle('nothumb', !m.thumb);
+  }
+  setIcon(b.querySelector('.badge'), m.icon, m.title);
+  b.classList.remove('leaving');
+  return b;
+}
+
+function render(st) {
+  state = st;
+  setIcon(launchpad.querySelector('.ic'), st.launchpad, 'Lanceur', LAUNCHPAD_SVG);
+  if (apps.firstChild !== launchpad) apps.prepend(launchpad);
+  const keep = new Set(st.apps.map(a => a.id));
   for (const [id, el] of els) if (!keep.has(id)) { el.remove(); els.delete(id); }
   let firstRun = true;
-  list.forEach((it, i) => {
+  st.apps.forEach((it, i) => {
     const b = tileFor(it);
     b.classList.toggle('gap', !it.pinned && firstRun && i > 0);
     if (!it.pinned) firstRun = false;
-    if (apps.children[i] !== b) apps.insertBefore(b, apps.children[i] || null);
+    if (apps.children[i + 1] !== b) apps.insertBefore(b, apps.children[i + 1] || null);
   });
+
+  const keepMin = new Set(st.minimized.map(m => m.hwnd));
+  for (const [h, el] of minEls) if (!keepMin.has(h)) { el.remove(); minEls.delete(h); }
+  st.minimized.forEach((m, i) => {
+    const b = minFor(m);
+    if (mins.children[i] !== b) mins.insertBefore(b, mins.children[i] || null);
+  });
+
+  const trash = $('trash');
+  trash.hidden = !st.trash;
+  if (st.trash) {
+    setIcon(trash.querySelector('.ic'), st.trash.icon, 'Corbeille', TRASH_SVG(st.trash.full));
+    trash.title = st.trash.full ? 'Corbeille (pleine)' : 'Corbeille (vide)';
+  }
+  $('sep-min').hidden = !st.trash && !st.minimized.length;
+}
+$('trash').onclick = () => invoke('trash_action', { action: 'open' });
+$('trash').oncontextmenu = e => { e.stopPropagation(); invoke('trash_action', { action: 'menu' }); };
+
+// ---- Effet génie (dessiné par la fenêtre transparente « fx »)
+// Rectangle d'un élément du dock en pixels physiques, dans le repère de l'écran principal.
+function screenRect(el, dockRect) {
+  const r = el.getBoundingClientRect(), d = devicePixelRatio;
+  return [dockRect[0] + r.left * d, dockRect[1] + r.top * d, dockRect[0] + r.right * d, dockRect[1] + r.bottom * d];
+}
+function slotFor(hwnd) {
+  const m = minEls.get(hwnd);
+  if (m) return m;
+  const it = state.apps.find(a => a.windows.some(w => w.hwnd === hwnd));
+  return it ? els.get(it.id) : null;
+}
+const slotTarget = slot => slot.classList.contains('min') ? slot.querySelector('.thumb') : slot.querySelector('.ic');
+
+// Une fenêtre vient d'être réduite : elle « coule » dans sa vignette.
+listen('genie', e => {
+  const p = e.payload, slot = slotFor(p.hwnd);
+  if (!slot) return;
+  slot.classList.add('arriving');
+  emitTo('fx', 'genie-run', { img: p.img, win: p.from, slot: screenRect(slotTarget(slot), p.dock), dir: 'min', ms: S.genie_ms });
+  setTimeout(() => slot.classList.remove('arriving'), S.genie_ms - 60);
+});
+// Restaurer : l'image ressort de la vignette, puis la vraie fenêtre réapparaît.
+async function restoreWithGenie(hwnd) {
+  const slot = slotFor(hwnd);
+  const info = S.genie && slot ? await invoke('genie_restore_info', { hwnd }) : null;
+  if (!info) { invoke('show_window', { hwnd }); return; }
+  if (slot.classList.contains('min')) slot.classList.add('leaving');
+  emitTo('fx', 'genie-run', { img: info.img, win: info.to, slot: screenRect(slotTarget(slot), info.dock), dir: 'restore', ms: S.genie_ms });
+  setTimeout(() => invoke('show_window', { hwnd }), S.genie_ms - 30);
 }
 
 // ---- Réorganiser les épingles par glisser-déposer
@@ -146,9 +248,14 @@ new ResizeObserver(() => {
 }).observe(dock);
 
 invoke('get_settings').then(s => {
+  S = s;
+  const root = document.documentElement.style;
+  root.setProperty('--icon', s.icon_size + 'px');
+  root.setProperty('--dock-radius', s.corner_radius + 'px');
   const [r, g, b, a] = s.tint;
-  if (s.blur === 'blur') document.body.style.setProperty('--glass', `rgba(${r},${g},${b},${(a / 255).toFixed(2)})`);
-  if (s.blur === 'none') document.body.style.setProperty('--glass', `rgba(${r},${g},${b},.94)`);
+  if (s.blur === 'blur') root.setProperty('--glass', `rgba(${r},${g},${b},${(a / 255).toFixed(2)})`);
+  if (s.blur === 'none') root.setProperty('--glass', `rgba(${r},${g},${b},.94)`);
+  clock.hidden = $('sep-clock').hidden = !s.show_clock;
 });
 invoke('get_dock').then(render);
 listen('dock-changed', e => render(e.payload));

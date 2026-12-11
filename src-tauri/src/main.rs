@@ -1,13 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capture;
+mod genie;
 mod glass;
 mod icons;
+mod macicons;
 mod shell;
 mod tasks;
 mod win;
 
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
@@ -15,7 +19,7 @@ use std::{
         atomic::{AtomicBool, AtomicIsize, Ordering},
         Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -28,13 +32,15 @@ use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, SetWindowPos, ShowWindowAsync, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
+    GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
-/// Hauteur du dock (px logiques) et rayon des coins (aligné sur les coins DWM de Windows 11).
-const DOCK_H: f64 = 58.0;
+/// Rayon des coins du lanceur (aligné sur les coins DWM de Windows 11).
 const RADIUS: f64 = 8.0;
+/// Largeur max des captures de fenêtres (vignettes + génie).
+const CAPTURE_W: usize = 720;
 
 // ---------------------------------------------------------------- Réglages
 
@@ -55,6 +61,24 @@ struct Settings {
     bottom_margin: f64,
     /// Raccourci du lanceur.
     hotkey: String,
+    /// Taille des icônes du dock (px logiques).
+    icon_size: f64,
+    /// Rayon des coins du dock (px logiques).
+    corner_radius: f64,
+    /// Clé API macosicons.com (gratuite, personnelle : https://macosicons.com/developers). Vide = icônes Windows.
+    macosicons_api_key: String,
+    /// Nombre max de requêtes macOSicons par mois (le forfait gratuit en donne 50).
+    macosicons_monthly_limit: u32,
+    /// Recherche macOSicons à utiliser pour un exécutable, ex. {"code": "Visual Studio Code"}.
+    icon_queries: HashMap<String, String>,
+    /// Animation génie à la réduction / restauration des fenêtres.
+    genie: bool,
+    /// Durée de l'animation génie (ms).
+    genie_ms: u32,
+    /// Fenêtres réduites en vignettes à droite du dock (comme macOS).
+    show_minimized: bool,
+    show_trash: bool,
+    show_clock: bool,
 }
 
 impl Default for Settings {
@@ -64,10 +88,41 @@ impl Default for Settings {
             reserve_space: true,
             hide_on_fullscreen: true,
             blur: "acrylic".into(),
-            tint: [18, 20, 28, 120],
-            bottom_margin: 8.0,
+            tint: [28, 30, 38, 110],
+            bottom_margin: 6.0,
             hotkey: "Alt+Space".into(),
+            icon_size: 52.0,
+            corner_radius: 18.0,
+            macosicons_api_key: String::new(),
+            macosicons_monthly_limit: 50,
+            icon_queries: HashMap::new(),
+            genie: true,
+            genie_ms: 560,
+            show_minimized: true,
+            show_trash: true,
+            show_clock: true,
         }
+    }
+}
+
+/// Réglages envoyés à l'interface (sans la clé API).
+#[derive(Serialize, Clone)]
+struct UiSettings {
+    blur: String,
+    tint: [u8; 4],
+    icon_size: f64,
+    corner_radius: f64,
+    genie: bool,
+    genie_ms: u32,
+    show_minimized: bool,
+    show_trash: bool,
+    show_clock: bool,
+}
+
+impl Settings {
+    fn dock_height(&self) -> f64 {
+        // marge haute (rebond) + icône + points des applis ouvertes
+        self.icon_size + 26.0
     }
 }
 
@@ -108,15 +163,48 @@ struct WinEntry {
     minimized: bool,
 }
 
+#[derive(Serialize, Clone, PartialEq, Default)]
+struct Icon {
+    url: Option<String>,
+    /// Icône déjà au format macOS (carré arrondi) : pas de plaque de fond.
+    mac: bool,
+    /// Attribution macOSicons (créateur de l'icône).
+    credit: Option<String>,
+}
+
 #[derive(Serialize, Clone, PartialEq)]
 struct DockItem {
     id: String,
     name: String,
-    icon: Option<String>,
+    icon: Icon,
     pinned: bool,
     launch: String,
     windows: Vec<WinEntry>,
     active: bool,
+}
+
+/// Fenêtre réduite, affichée en vignette à droite du dock.
+#[derive(Serialize, Clone, PartialEq)]
+struct MinItem {
+    hwnd: isize,
+    title: String,
+    app: String,
+    icon: Icon,
+    thumb: Option<String>,
+}
+
+#[derive(Serialize, Clone, PartialEq)]
+struct TrashItem {
+    full: bool,
+    icon: Icon,
+}
+
+#[derive(Serialize, Clone, PartialEq, Default)]
+struct DockState {
+    apps: Vec<DockItem>,
+    minimized: Vec<MinItem>,
+    trash: Option<TrashItem>,
+    launchpad: Icon,
 }
 
 #[derive(Default)]
@@ -124,7 +212,10 @@ struct Live {
     wins: Vec<tasks::Win>,
     last_fg: isize,
     order: Vec<String>,
-    snapshot: Vec<DockItem>,
+    /// Ordre de réduction des fenêtres (la plus récente à droite).
+    min_order: Vec<isize>,
+    trash_full: bool,
+    snapshot: DockState,
 }
 
 struct AppState {
@@ -137,7 +228,10 @@ struct AppState {
     pin_stems: Mutex<HashMap<String, String>>,
     dirty: AtomicBool,
     dock_hwnd: AtomicIsize,
+    fx_hwnd: AtomicIsize,
     dock_width: Mutex<f64>,
+    /// Dossier d'icônes personnelles : <nom de l'exe>.png (prioritaire sur tout le reste).
+    icons_dir: PathBuf,
 }
 
 fn default_pinned() -> Vec<Item> {
@@ -188,8 +282,92 @@ fn pinned_icon_path(it: &Item) -> String {
     it.path.clone()
 }
 
-/// Fusionne les épingles et les fenêtres ouvertes en une liste d'icônes du dock.
-fn build_snapshot(s: &AppState) -> Vec<DockItem> {
+/// Nom d'appli à chercher sur macOSicons pour les exécutables Windows courants.
+fn mac_alias(stem: &str) -> Option<&'static str> {
+    Some(match stem {
+        "explorer" => "Finder",
+        "windowsterminal" | "wt" | "cmd" | "powershell" | "pwsh" | "conhost" => "Terminal",
+        "notepad" => "TextEdit",
+        "calculatorapp" | "calc" => "Calculator",
+        "systemsettings" => "System Settings",
+        "msedge" => "Microsoft Edge",
+        "chrome" => "Google Chrome",
+        "firefox" => "Firefox",
+        "brave" => "Brave Browser",
+        "opera" => "Opera",
+        "code" => "Visual Studio Code",
+        "cursor" => "Cursor",
+        "spotify" => "Spotify",
+        "telegram" => "Telegram",
+        "discord" => "Discord",
+        "whatsapp" => "WhatsApp",
+        "claude" => "Claude",
+        "chatgpt" => "ChatGPT",
+        "slack" => "Slack",
+        "ms-teams" | "teams" => "Microsoft Teams",
+        "outlook" | "olk" => "Microsoft Outlook",
+        "winword" => "Microsoft Word",
+        "excel" => "Microsoft Excel",
+        "powerpnt" => "Microsoft PowerPoint",
+        "onenote" => "Microsoft OneNote",
+        "vlc" => "VLC",
+        "steam" => "Steam",
+        "obs64" => "OBS",
+        "notion" => "Notion",
+        "obsidian" => "Obsidian",
+        "figma" => "Figma",
+        "zoom" => "Zoom",
+        "taskmgr" => "Activity Monitor",
+        "mspaint" => "Preview",
+        "photos" => "Photos",
+        "winstore.app" => "App Store",
+        "thunderbird" => "Thunderbird",
+        "signal" => "Signal",
+        "1password" => "1Password",
+        "bitwarden" => "Bitwarden",
+        "githubdesktop" => "GitHub Desktop",
+        "postman" => "Postman",
+        "blender" => "Blender",
+        "audacity" => "Audacity",
+        "idea64" => "IntelliJ IDEA",
+        "pycharm64" => "PyCharm",
+        "__launchpad" => "Launchpad",
+        "__trash" => "Trash",
+        "__trash_full" => "Trash Full",
+        _ => return None,
+    })
+}
+
+/// Icône d'une appli : dossier perso > macOSicons > icône Windows.
+fn resolve_icon(s: &AppState, stem: &str, query: Option<String>, fallback: impl FnOnce() -> Option<String>) -> Icon {
+    let own = s.icons_dir.join(format!("{}.png", stem.trim_start_matches("__")));
+    if own.is_file() {
+        if let Some(url) = icons::file_icon_url(&own) {
+            return Icon { url: Some(url), mac: true, credit: None };
+        }
+    }
+    if macicons::enabled() {
+        let q = s.settings.icon_queries.get(stem).cloned().or_else(|| mac_alias(stem).map(String::from)).or(query);
+        if let Some(m) = q.and_then(|q| macicons::lookup(&q)) {
+            if let Some(url) = m.file.as_deref().and_then(|f| icons::file_icon_url(Path::new(f))) {
+                let who = if m.credit.is_empty() { String::new() } else { format!("{} · ", m.credit) };
+                return Icon { url: Some(url), mac: true, credit: Some(format!("Icône « {} » : {who}macOSicons.com", m.app_name)) };
+            }
+        }
+    }
+    Icon { url: fallback(), mac: false, credit: None }
+}
+
+fn pin_query(it: &Item) -> Option<String> {
+    if it.path.to_lowercase().ends_with(".lnk") {
+        return Some(it.name.clone());
+    }
+    let p = win::resolve_path(&it.path).unwrap_or_else(|| it.path.clone());
+    icons::display_name(&p).or_else(|| Some(it.name.clone()))
+}
+
+/// Fusionne les épingles, les fenêtres ouvertes, les fenêtres réduites et la corbeille.
+fn build_snapshot(s: &AppState) -> DockState {
     let pinned = s.pinned.lock().unwrap().clone();
     let (wins, last_fg, mut order) = {
         let l = s.live.lock().unwrap();
@@ -230,10 +408,11 @@ fn build_snapshot(s: &AppState) -> Vec<DockItem> {
             }
         }
         let (windows, active) = to_entries(&ws);
+        let icon = resolve_icon(s, &stem, pin_query(it), || icons::system_icon_url(&pinned_icon_path(it)));
         out.push(DockItem {
             id: format!("pin:{}", it.path),
             name: it.name.clone(),
-            icon: icons::icon_for(&pinned_icon_path(it)),
+            icon,
             pinned: true,
             launch: it.path.clone(),
             windows,
@@ -253,10 +432,12 @@ fn build_snapshot(s: &AppState) -> Vec<DockItem> {
     for k in &order {
         let Some(g) = groups.iter().find(|g| &g.0 == k) else { continue };
         let (windows, active) = to_entries(&g.2);
+        let name = icons::display_name(&g.1).unwrap_or_else(|| win::stem_lower(&g.1));
+        let icon = resolve_icon(s, &win::stem_lower(&g.1), Some(name.clone()), || icons::system_icon_url(&g.1));
         out.push(DockItem {
             id: format!("run:{}", k),
-            name: icons::display_name(&g.1).unwrap_or_else(|| win::stem_lower(&g.1)),
-            icon: icons::icon_for(&g.1),
+            name,
+            icon,
             pinned: false,
             launch: g.1.clone(),
             windows,
@@ -264,11 +445,45 @@ fn build_snapshot(s: &AppState) -> Vec<DockItem> {
         });
     }
     s.live.lock().unwrap().order = order;
-    out
+
+    // Fenêtres réduites, dans l'ordre où elles ont été réduites.
+    let mut minimized = Vec::new();
+    if s.settings.show_minimized {
+        let min_order = {
+            let mut l = s.live.lock().unwrap();
+            let now_min: Vec<isize> = wins.iter().filter(|w| w.minimized).map(|w| w.hwnd).collect();
+            l.min_order.retain(|h| now_min.contains(h));
+            for h in now_min {
+                if !l.min_order.contains(&h) {
+                    l.min_order.push(h);
+                }
+            }
+            l.min_order.clone()
+        };
+        for h in min_order {
+            let Some(w) = wins.iter().find(|w| w.hwnd == h) else { continue };
+            let Some(app) = out.iter().find(|a| a.windows.iter().any(|x| x.hwnd == h)) else { continue };
+            minimized.push(MinItem {
+                hwnd: h,
+                title: w.title.clone(),
+                app: app.id.clone(),
+                icon: app.icon.clone(),
+                thumb: capture::info(h).map(|c| c.0),
+            });
+        }
+    }
+
+    let trash = s.settings.show_trash.then(|| {
+        let full = s.live.lock().unwrap().trash_full;
+        let (stem, stock) = if full { ("__trash_full", 32) } else { ("__trash", 31) };
+        TrashItem { full, icon: resolve_icon(s, stem, None, || icons::stock_icon_url(stock)) }
+    });
+    let launchpad = resolve_icon(s, "__launchpad", None, || None);
+    DockState { apps: out, minimized, trash, launchpad }
 }
 
 fn find_item(s: &AppState, id: &str) -> Option<DockItem> {
-    s.live.lock().unwrap().snapshot.iter().find(|i| i.id == id).cloned()
+    s.live.lock().unwrap().snapshot.apps.iter().find(|i| i.id == id).cloned()
 }
 
 fn save_pinned(s: &AppState) {
@@ -305,6 +520,33 @@ fn activate_window(s: &AppState, h: isize) {
 
 // ---------------------------------------------------------------- Placement du dock
 
+/// Rectangle relatif au moniteur principal (pixels physiques) : c'est le repère de la fenêtre fx.
+fn rel(r: RECT) -> [i32; 4] {
+    let m = shell::primary_monitor_rect();
+    [r.left - m.left, r.top - m.top, r.right - m.left, r.bottom - m.top]
+}
+
+fn dock_rect(s: &AppState) -> [i32; 4] {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(win::hwnd(s.dock_hwnd.load(Ordering::SeqCst)), &mut r);
+    }
+    rel(r)
+}
+
+/// La fenêtre fx (animation génie) couvre l'écran principal, au-dessus du dock, sans jamais
+/// prendre le focus ni les clics.
+fn layout_fx(s: &AppState) {
+    let h = win::hwnd(s.fx_hwnd.load(Ordering::SeqCst));
+    if h.is_invalid() {
+        return;
+    }
+    let m = shell::primary_monitor_rect();
+    unsafe {
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE);
+    }
+}
+
 /// À appeler sur le thread principal.
 fn layout_dock(app: &AppHandle) {
     let s = app.state::<AppState>();
@@ -316,7 +558,7 @@ fn layout_dock(app: &AppHandle) {
     let scale = w.scale_factor().unwrap_or(1.0);
     let mon: RECT = shell::primary_monitor_rect();
     let width = (*s.dock_width.lock().unwrap() * scale).round() as i32;
-    let height = (DOCK_H * scale).round() as i32;
+    let height = (s.settings.dock_height() * scale).round() as i32;
     let margin = (s.settings.bottom_margin * scale).round() as i32;
     let bottom = if s.settings.reserve_space {
         shell::register_appbar(h, mon, height + margin * 2)
@@ -328,7 +570,8 @@ fn layout_dock(app: &AppHandle) {
     unsafe {
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE);
     }
-    glass::round_corners(h, width, height, (RADIUS * scale).round() as i32);
+    glass::round_region(h, width, height, (s.settings.corner_radius * scale).round() as i32);
+    layout_fx(&s);
 }
 
 // ---------------------------------------------------------------- Boucle de surveillance
@@ -339,7 +582,12 @@ fn poller(app: AppHandle) {
     let mut tray_prev = shell::primary_tray();
     let mut mon_prev = shell::primary_monitor_rect();
     let mut fs_hidden = false;
+    let mut last_cap = Instant::now() - Duration::from_secs(10);
+    let mut last_cap_h = 0isize;
+    let mut pending: Vec<(isize, Instant)> = Vec::new();
+    let mut tick: u32 = 0;
     loop {
+        tick = tick.wrapping_add(1);
         let s = app.state::<AppState>();
         shell::enforce();
 
@@ -359,6 +607,27 @@ fn poller(app: AppHandle) {
         let fg = unsafe { GetForegroundWindow() };
         let fg_own = win::window_pid(fg) == own;
         let wins = tasks::enumerate(own);
+
+        // Capture régulière de la fenêtre active : sert de vignette et d'image pour le génie
+        // (une fois réduite, une fenêtre ne peut plus être capturée).
+        let want_caps = s.settings.genie || s.settings.show_minimized;
+        let fgv = win::hval(fg);
+        if want_caps
+            && !fg_own
+            && wins.iter().any(|w| w.hwnd == fgv && !w.minimized)
+            && (fgv != last_cap_h || last_cap.elapsed() > Duration::from_millis(1500))
+        {
+            capture::capture(fgv, CAPTURE_W);
+            last_cap = Instant::now();
+            last_cap_h = fgv;
+        }
+        if tick % 20 == 0 {
+            capture::retain(&wins.iter().map(|w| w.hwnd).collect::<Vec<_>>());
+        }
+        if s.settings.show_trash && tick % 8 == 1 {
+            let full = shell::recycle_bin_count() > 0;
+            s.live.lock().unwrap().trash_full = full;
+        }
         {
             let mut l = s.live.lock().unwrap();
             if !fg.is_invalid() && !fg_own {
@@ -376,8 +645,12 @@ fn poller(app: AppHandle) {
             let fs = !fg_own && shell::is_fullscreen(fg, dock);
             if fs != fs_hidden {
                 fs_hidden = fs;
+                let fx = win::hwnd(s.fx_hwnd.load(Ordering::SeqCst));
                 unsafe {
                     let _ = ShowWindowAsync(dock, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                    if !fx.is_invalid() {
+                        let _ = ShowWindowAsync(fx, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                    }
                 }
             }
         }
@@ -396,8 +669,31 @@ fn poller(app: AppHandle) {
             let _ = app.emit("dock-changed", snap);
         }
 
+        // Génie : une fenêtre vient d'être réduite. On attend qu'elle apparaisse réduite dans
+        // l'instantané (le dock a alors sa vignette), puis le dock lance l'animation.
+        pending.extend(genie::take_pending().into_iter().map(|h| (h, Instant::now())));
+        if !pending.is_empty() {
+            let mins: Vec<isize> = s.live.lock().unwrap().wins.iter().filter(|w| w.minimized).map(|w| w.hwnd).collect();
+            let dock = dock_rect(&s);
+            pending.retain(|(h, t)| {
+                if mins.contains(h) {
+                    if s.settings.genie {
+                        if let Some((img, r)) = capture::info(*h) {
+                            let _ = app.emit_to(
+                                "dock",
+                                "genie",
+                                serde_json::json!({ "hwnd": h, "img": img, "from": rel(r), "dock": dock }),
+                            );
+                        }
+                    }
+                    return false;
+                }
+                t.elapsed() < Duration::from_secs(1)
+            });
+        }
+
         for _ in 0..7 {
-            if s.dirty.swap(false, Ordering::SeqCst) {
+            if s.dirty.swap(false, Ordering::SeqCst) | genie::WAKE.swap(false, Ordering::SeqCst) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -408,30 +704,46 @@ fn poller(app: AppHandle) {
 // ---------------------------------------------------------------- Commandes du dock
 
 #[tauri::command]
-fn get_dock(s: State<AppState>) -> Vec<DockItem> {
+fn get_dock(s: State<AppState>) -> DockState {
     s.live.lock().unwrap().snapshot.clone()
 }
 
 #[tauri::command]
-fn get_settings(s: State<AppState>) -> Settings {
-    s.settings.clone()
+fn get_settings(s: State<AppState>) -> UiSettings {
+    let st = &s.settings;
+    UiSettings {
+        blur: st.blur.clone(),
+        tint: st.tint,
+        icon_size: st.icon_size,
+        corner_radius: st.corner_radius,
+        genie: st.genie,
+        genie_ms: st.genie_ms,
+        show_minimized: st.show_minimized,
+        show_trash: st.show_trash,
+        show_clock: st.show_clock,
+    }
 }
 
-/// Clic gauche : lancer, mettre au premier plan, minimiser, ou passer à la fenêtre suivante.
+/// Clic gauche : lancer, mettre au premier plan, réduire, ou passer à la fenêtre suivante.
+/// Renvoie une fenêtre réduite à restaurer avec l'effet génie (c'est le dock qui l'anime).
 #[tauri::command]
-fn activate_item(s: State<AppState>, id: String) {
-    let Some(it) = find_item(&s, &id) else { return };
+fn activate_item(s: State<AppState>, id: String) -> Option<isize> {
+    let it = find_item(&s, &id)?;
     if it.windows.is_empty() {
         shell_open(it.launch, None);
-        return;
+        return None;
     }
     let last = s.live.lock().unwrap().last_fg;
     let target = if it.windows.len() == 1 {
         let w = &it.windows[0];
         if w.hwnd == last && !w.minimized {
+            // Capture fraîche juste avant la réduction : c'est elle qui « coule » dans le dock.
+            if s.settings.genie {
+                capture::capture(w.hwnd, CAPTURE_W);
+            }
             tasks::minimize(w.hwnd);
             s.dirty.store(true, Ordering::SeqCst);
-            return;
+            return None;
         }
         w.hwnd
     } else {
@@ -442,7 +754,75 @@ fn activate_item(s: State<AppState>, id: String) {
             _ => it.windows[0].hwnd,
         }
     };
+    let minimized = it.windows.iter().any(|w| w.hwnd == target && w.minimized);
+    if minimized && s.settings.genie && capture::info(target).is_some() {
+        return Some(target);
+    }
     activate_window(&s, target);
+    None
+}
+
+#[derive(Serialize)]
+struct GenieInfo {
+    img: String,
+    to: [i32; 4],
+    dock: [i32; 4],
+}
+
+/// Image et position finale d'une fenêtre réduite, pour l'animation de restauration.
+#[tauri::command]
+fn genie_restore_info(s: State<AppState>, hwnd: isize) -> Option<GenieInfo> {
+    if !s.settings.genie {
+        return None;
+    }
+    let (img, _) = capture::info(hwnd)?;
+    let to = capture::restore_rect(hwnd)?;
+    Some(GenieInfo { img, to: rel(to), dock: dock_rect(&s) })
+}
+
+#[tauri::command]
+fn show_window(s: State<AppState>, hwnd: isize) {
+    activate_window(&s, hwnd);
+}
+
+/// Clic droit sur une vignette de fenêtre réduite.
+#[tauri::command]
+fn minimized_menu(app: AppHandle, s: State<AppState>, hwnd: isize) -> Result<(), String> {
+    let e = |e: tauri::Error| e.to_string();
+    let menu = Menu::new(&app).map_err(e)?;
+    let title = s.live.lock().unwrap().wins.iter().find(|w| w.hwnd == hwnd).map(|w| w.title.clone()).unwrap_or_default();
+    if !title.is_empty() {
+        menu.append(&MenuItem::with_id(&app, "noop:", menu_label(&title), false, None::<&str>).map_err(e)?).map_err(e)?;
+        menu.append(&PredefinedMenuItem::separator(&app).map_err(e)?).map_err(e)?;
+    }
+    menu.append(&MenuItem::with_id(&app, format!("act:{hwnd}"), "Restaurer", true, None::<&str>).map_err(e)?).map_err(e)?;
+    menu.append(&MenuItem::with_id(&app, format!("close:{hwnd}"), "Fermer la fenêtre", true, None::<&str>).map_err(e)?)
+        .map_err(e)?;
+    if let Some(d) = app.get_webview_window("dock") {
+        d.popup_menu(&menu).map_err(e)?;
+    }
+    Ok(())
+}
+
+/// Corbeille : ouvrir, ou menu (ouvrir / vider).
+#[tauri::command]
+fn trash_action(app: AppHandle, action: String) -> Result<(), String> {
+    match action.as_str() {
+        "open" => shell_open("shell:RecycleBinFolder".into(), None),
+        "menu" => {
+            let e = |e: tauri::Error| e.to_string();
+            let menu = Menu::new(&app).map_err(e)?;
+            menu.append(&MenuItem::with_id(&app, "trash:open", "Ouvrir", true, None::<&str>).map_err(e)?).map_err(e)?;
+            let full = app.state::<AppState>().live.lock().unwrap().trash_full;
+            menu.append(&MenuItem::with_id(&app, "trash:empty", "Vider la corbeille…", full, None::<&str>).map_err(e)?)
+                .map_err(e)?;
+            if let Some(d) = app.get_webview_window("dock") {
+                d.popup_menu(&menu).map_err(e)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Clic molette : nouvelle instance.
@@ -495,6 +875,11 @@ fn item_menu(app: AppHandle, s: State<AppState>, id: String) -> Result<(), Strin
             )
             .map_err(e)?,
     }
+    // Attribution exigée par macOSicons : créateur de l'icône + source.
+    if let Some(c) = &it.icon.credit {
+        menu.append(&PredefinedMenuItem::separator(&app).map_err(e)?).map_err(e)?;
+        menu.append(&MenuItem::with_id(&app, "noop:", menu_label(c), false, None::<&str>).map_err(e)?).map_err(e)?;
+    }
     if let Some(d) = app.get_webview_window("dock") {
         d.popup_menu(&menu).map_err(e)?;
     }
@@ -505,9 +890,14 @@ fn glassdock_menu(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::new(app)?;
     let tb = if shell::is_taskbar_hidden() { "Afficher la barre des tâches Windows" } else { "Masquer la barre des tâches Windows" };
     menu.append(&MenuItem::with_id(app, "gd:launcher", "Lanceur (Alt+Espace)", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(app, "gd:start", "Menu Démarrer Windows", true, None::<&str>)?)?;
     menu.append(&MenuItem::with_id(app, "gd:taskmgr", "Gestionnaire des tâches", true, None::<&str>)?)?;
     menu.append(&MenuItem::with_id(app, "gd:taskbar", tb, true, None::<&str>)?)?;
     menu.append(&MenuItem::with_id(app, "gd:settings", "Réglages de GlassDock…", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(app, "gd:icons", "Dossier d'icônes perso…", true, None::<&str>)?)?;
+    if !macicons::enabled() {
+        menu.append(&MenuItem::with_id(app, "gd:macosicons", "Obtenir une clé macOSicons (gratuite)…", true, None::<&str>)?)?;
+    }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItem::with_id(app, "gd:quit", "Quitter GlassDock", true, None::<&str>)?)?;
     if let Some(d) = app.get_webview_window("dock") {
@@ -546,8 +936,22 @@ fn on_menu(app: &AppHandle, id: &str) {
             }
         }
         "unpin" => do_unpin(&s, arg),
+        "trash" => match arg {
+            "open" => shell_open("shell:RecycleBinFolder".into(), None),
+            "empty" => {
+                let dock = s.dock_hwnd.load(Ordering::SeqCst);
+                std::thread::spawn(move || shell::empty_recycle_bin(win::hwnd(dock)));
+            }
+            _ => {}
+        },
         "gd" => match arg {
             "launcher" => toggle_launcher(app),
+            "start" => shell::send_combo(&[shell::VK_LWIN]),
+            "icons" => {
+                let _ = fs::create_dir_all(&s.icons_dir);
+                shell_open(s.icons_dir.to_string_lossy().to_string(), None);
+            }
+            "macosicons" => shell_open("https://macosicons.com/developers".into(), None),
             "taskmgr" => shell_open("taskmgr.exe".into(), None),
             "settings" => {
                 shell_open("notepad.exe".into(), Some(format!("\"{}\"", s.settings_path.display())));
@@ -636,7 +1040,7 @@ fn reorder_pinned(s: State<AppState>, from: usize, to: usize) {
 
 #[tauri::command]
 async fn get_icon(path: String) -> Option<String> {
-    tauri::async_runtime::spawn_blocking(move || icons::icon_for(&path)).await.ok().flatten()
+    tauri::async_runtime::spawn_blocking(move || icons::system_icon_url(&path)).await.ok().flatten()
 }
 
 // ---------------------------------------------------------------- Lanceur
@@ -800,6 +1204,19 @@ fn main() {
                 .build(),
         )
         .on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()))
+        // Icônes et captures servies localement : http://gdicon.localhost/…
+        .register_uri_scheme_protocol("gdicon", |_ctx, req| {
+            let r = tauri::http::Response::builder();
+            match icons::serve(req.uri().path()) {
+                Some(png) => r
+                    .header("Content-Type", "image/png")
+                    .header("Cache-Control", "max-age=31536000, immutable")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(Cow::Owned(png)),
+                None => r.status(404).body(Cow::Borrowed(&[][..])),
+            }
+            .unwrap()
+        })
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             fs::create_dir_all(&dir)?;
@@ -810,7 +1227,10 @@ fn main() {
                 .ok()
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_else(default_pinned);
-            let est_width = (pinned.len() as f64 + 4.0) * 50.0 + 120.0;
+            let est_width = (pinned.len() as f64 + 4.0) * (settings.icon_size + 8.0) + 100.0;
+            let icons_dir = dir.join("icons");
+            let _ = fs::create_dir_all(&icons_dir);
+            macicons::init(dir.join("macosicons-cache"), &settings.macosicons_api_key, settings.macosicons_monthly_limit);
 
             let dock = app.get_webview_window("dock").expect("fenêtre dock");
             let dock_hwnd = win::hval(win::hwnd(dock.hwnd()?.0 as isize));
@@ -825,14 +1245,35 @@ fn main() {
                 pin_stems: Mutex::new(HashMap::new()),
                 dirty: AtomicBool::new(true),
                 dock_hwnd: AtomicIsize::new(dock_hwnd),
+                fx_hwnd: AtomicIsize::new(0),
                 dock_width: Mutex::new(est_width),
+                icons_dir,
             });
 
             if settings.hide_windows_taskbar {
                 shell::hide_taskbar();
             }
 
-            // Verre + coins arrondis sur les deux fenêtres.
+            // Fenêtre de l'effet génie : plein écran, transparente, ne prend ni le focus ni les clics.
+            if let Some(fx) = app.get_webview_window("fx") {
+                if settings.genie {
+                    let _ = fx.set_ignore_cursor_events(true);
+                    let fh = win::hwnd(fx.hwnd()?.0 as isize);
+                    unsafe {
+                        let ex = GetWindowLongPtrW(fh, GWL_EXSTYLE);
+                        SetWindowLongPtrW(fh, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize);
+                    }
+                    app.state::<AppState>().fx_hwnd.store(win::hval(fh), Ordering::SeqCst);
+                    layout_fx(&app.state::<AppState>());
+                    let _ = fx.show();
+                    genie::disable_system_animation();
+                    genie::start_hook();
+                } else {
+                    let _ = fx.close();
+                }
+            }
+
+            // Verre + coins arrondis.
             glass::apply_blur(win::hwnd(dock_hwnd), &settings.blur, settings.tint);
             layout_dock(app.handle());
             // show() de Tauri (et pas ShowWindow) : rend aussi le WebView2 visible.
@@ -869,6 +1310,10 @@ fn main() {
             get_dock,
             get_settings,
             activate_item,
+            genie_restore_info,
+            show_window,
+            minimized_menu,
+            trash_action,
             new_instance,
             item_menu,
             shell_action,

@@ -1,0 +1,74 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>GlassDock fx</title>
+<style>html,body{margin:0;height:100%;background:transparent;overflow:hidden;pointer-events:none}canvas{display:block;width:100vw;height:100vh}</style>
+</head><body><canvas id="c"></canvas>
+<script>
+// Effet génie, façon macOS. La fenêtre couvre l'écran principal, transparente et sans clics.
+// Toutes les coordonnées reçues sont en pixels physiques, relatives à l'écran principal :
+// le canevas est dimensionné en pixels physiques pour dessiner directement dans ce repère.
+const c = document.getElementById('c'), g = c.getContext('2d');
+const runs = [];
+let raf = 0;
+
+function fit() {
+  const w = Math.round(innerWidth * devicePixelRatio), h = Math.round(innerHeight * devicePixelRatio);
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+}
+addEventListener('resize', fit); fit();
+
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = t => t * t * (3 - 2 * t);
+const easeInOut = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+/**
+ * Dessine la fenêtre `win` aspirée vers `slot`, t ∈ [0,1] (0 = fenêtre, 1 = dans le dock).
+ * Phase 1 : les côtés se courbent en entonnoir vers la cible. Phase 2 : l'image glisse dans l'entonnoir,
+ * le bas en premier, en se rétrécissant jusqu'à la taille de la vignette.
+ */
+function drawGenie(img, win, slot, t) {
+  const [wl, wt, wr, wb] = win, [sl, st, sr, sb] = slot;
+  const p = smooth(clamp(t / 0.42));                 // formation de l'entonnoir
+  const q = clamp((t - 0.18) / 0.82);                // glissement
+  const qTop = easeInOut(q), qBot = easeInOut(clamp(q * 1.35));
+  const top = lerp(wt, st, qTop), bot = lerp(wb, sb, qBot);
+  const y0 = wt, y1 = Math.max(st, wt + 1);          // l'entonnoir va du haut de la fenêtre au haut de la cible
+  const side = y => {
+    const e = smooth(clamp((y - y0) / (y1 - y0))) * p;
+    return [lerp(wl, sl, e), lerp(wr, sr, e)];
+  };
+  const N = 96, iw = img.naturalWidth, ih = img.naturalHeight;
+  g.globalAlpha = t > .9 ? 1 - (t - .9) / .1 * .35 : 1;
+  for (let i = 0; i < N; i++) {
+    const v0 = i / N, v1 = (i + 1) / N;
+    const ya = lerp(top, bot, v0), yb = lerp(top, bot, v1);
+    if (yb - ya <= 0) continue;
+    const [l, r] = side((ya + yb) / 2);
+    if (r - l < .5) continue;
+    g.drawImage(img, 0, v0 * ih, iw, (v1 - v0) * ih, l, ya, r - l, yb - ya + .75);
+  }
+  g.globalAlpha = 1;
+}
+
+function frame(now) {
+  g.clearRect(0, 0, c.width, c.height);
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const r = runs[i];
+    if (r.start === undefined) r.start = now;
+    const k = clamp((now - r.start) / r.ms);
+    drawGenie(r.img, r.win, r.slot, r.dir === 'min' ? k : 1 - k);
+    if (k >= 1) runs.splice(i, 1);
+  }
+  if (runs.length) raf = requestAnimationFrame(frame);
+  else { g.clearRect(0, 0, c.width, c.height); raf = 0; }
+}
+
+window.__TAURI__.event.listen('genie-run', async e => {
+  const p = e.payload;
+  const img = new Image();
+  img.src = p.img;
+  try { await img.decode(); } catch { return; }
+  fit();
+  runs.push({ img, win: p.win, slot: p.slot, dir: p.dir, ms: Math.max(150, p.ms || 560) });
+  if (!raf) raf = requestAnimationFrame(frame);
+});
+</script></body></html>

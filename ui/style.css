@@ -8,41 +8,58 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:default}
 :focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 img{-webkit-user-drag:none}
 
-/* ---------- Dock ----------
-   Le flou est appliqué par Windows à toute la fenêtre ; les coins sont rognés par DWM (8 px)
-   ou par une région sur Windows 10. Le rayon CSS est le même pour que la bordure tombe juste. */
-.dock{display:inline-flex;align-items:center;gap:2px;width:max-content;height:100vh;padding:0 6px;
-  border:1px solid var(--edge);border-radius:var(--radius);background:var(--glass)}
-.apps{display:flex;align-items:center;gap:2px}
-.sep{width:1px;height:26px;background:var(--edge);margin:0 6px;flex:none}
+/* ---------- Dock (style macOS) ----------
+   Le flou est appliqué par Windows à toute la fenêtre, dont les coins sont rognés par une région
+   (rayon --dock-radius) : le rayon CSS est le même pour que le liseré tombe juste. */
+:root{--icon:52px;--dock-radius:18px;--spring:cubic-bezier(.34,1.56,.64,1)}
+.dock{display:inline-flex;align-items:flex-end;gap:4px;width:max-content;height:100vh;padding:0 7px 13px;
+  border:1px solid rgba(255,255,255,.22);border-radius:var(--dock-radius);background:var(--glass);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}
+.apps{display:flex;align-items:flex-end;gap:4px}
+.apps:empty{display:none}
+.sep{width:1px;height:calc(var(--icon) * .78);margin:0 5px calc(var(--icon) * .11);flex:none;
+  background:linear-gradient(rgba(255,255,255,.06),rgba(255,255,255,.34),rgba(255,255,255,.06))}
+[hidden]{display:none!important}
 
-.sys,.tile,.clock{height:46px;border-radius:6px;display:flex;align-items:center;justify-content:center;flex:none;
-  transition:background-color .12s}
-.sys{width:42px}
-.sys svg{width:20px;height:20px;opacity:.92}
-#quick{width:52px}
-#quick svg{width:28px}
-.sys:hover,.tile:hover,.clock:hover{background:var(--hover)}
-.sys:active,.tile:active,.clock:active{background:var(--press)}
+.tile{position:relative;width:var(--icon);height:var(--icon);flex:none;display:flex;align-items:center;justify-content:center}
+.tile.gap{margin-left:8px}
+.ic{width:var(--icon);height:var(--icon);display:flex;align-items:center;justify-content:center;border-radius:22.5%;
+  transition:transform .28s var(--spring),filter .12s;filter:drop-shadow(0 2px 3px rgba(0,0,0,.28))}
+.ic img,.ic svg{width:100%;height:100%;object-fit:contain;display:block}
+/* Icône Windows : posée sur une plaque claire, comme les icônes non conformes sur macOS. */
+.ic.plate{background:linear-gradient(180deg,#fbfbfd,#e4e6eb);box-shadow:inset 0 0 0 .5px rgba(0,0,0,.18)}
+.ic.plate img{width:64%;height:64%}
+.ic.letter{font-size:calc(var(--icon) * .46);font-weight:600;color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.3)}
+.tile:hover .ic{transform:translateY(-3px) scale(1.07)}
+.tile:active .ic{filter:brightness(.62) drop-shadow(0 2px 3px rgba(0,0,0,.28));transition:filter 0s}
+.tile .dot{position:absolute;bottom:-9px;left:50%;width:4px;height:4px;margin-left:-2px;border-radius:50%;
+  background:rgba(255,255,255,.88);box-shadow:0 0 3px rgba(0,0,0,.4);opacity:0;transform:scale(.4);transition:opacity .2s,transform .2s}
+.tile.running .dot{opacity:1;transform:none}
+.tile.dragging{z-index:2}
+.tile.dragging .ic{transform:scale(1.1);transition:none}
 
-.tile{position:relative;width:48px}
-.tile.gap{margin-left:10px}
-.tile .ic{width:32px;height:32px;display:flex;align-items:center;justify-content:center;border-radius:8px;
-  font-size:17px;font-weight:600;color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.35);transition:transform .12s}
-.tile .ic img{width:32px;height:32px;object-fit:contain}
-.tile:active .ic{transform:scale(.9)}
-.tile.running{background:rgba(255,255,255,.04)}
-.tile.active{background:rgba(255,255,255,.11)}
-.tile .dot{position:absolute;bottom:2px;left:50%;width:0;height:3px;border-radius:2px;background:var(--dim);
-  transform:translateX(-50%);transition:width .15s,background-color .15s}
-.tile.running .dot{width:6px}
-.tile.multi .dot{width:10px}
-.tile.active .dot{width:18px;background:var(--accent)}
-.tile.dragging{z-index:2;transition:none;background:var(--hover)}
+/* Rebond au lancement */
+@keyframes bounce{0%,100%{transform:translateY(0)}40%{transform:translateY(-11px)}62%{transform:translateY(0)}78%{transform:translateY(-3px)}}
+.tile.bounce .ic{animation:bounce .9s ease-in-out infinite}
+.tile.bounce1 .ic{animation:bounce .7s ease-in-out}
 
-.clock{flex-direction:column;align-items:flex-end;justify-content:center;padding:0 10px;font-size:12px;line-height:1.35}
-.peek{width:8px;height:46px;margin-left:4px;border-left:1px solid var(--edge);border-radius:0 6px 6px 0;flex:none}
-.peek:hover{background:var(--hover)}
+/* Fenêtres réduites : vignette + petite icône de l'appli */
+.min .thumb{width:100%;height:100%;display:flex;align-items:center;justify-content:center}
+.min .thumb img{max-width:100%;max-height:100%;object-fit:contain;border-radius:3px;
+  box-shadow:0 2px 6px rgba(0,0,0,.35),0 0 0 .5px rgba(255,255,255,.2)}
+.min .badge{position:absolute;right:-3px;bottom:-3px;width:calc(var(--icon) * .42);height:calc(var(--icon) * .42);
+  transition:none;filter:drop-shadow(0 1px 2px rgba(0,0,0,.4))}
+.min.nothumb .thumb{display:none}
+.min.nothumb .badge{position:static;width:calc(var(--icon) * .8);height:calc(var(--icon) * .8)}
+.min:hover .thumb{transform:translateY(-3px) scale(1.05);transition:transform .28s var(--spring)}
+.min.arriving .thumb,.min.arriving .badge,.min.leaving{opacity:0}
+.min .thumb,.min .badge{transition:opacity .18s}
+.tile.arriving:not(.min) .ic{transform:scale(1.12)}
+
+.clock{height:var(--icon);display:flex;flex-direction:column;align-items:flex-end;justify-content:center;flex:none;
+  padding:0 8px;border-radius:12px;font-size:12px;line-height:1.35;color:var(--text);transition:background-color .12s}
+.clock span:last-child{color:var(--dim)}
+.clock:hover{background:var(--hover)}
 
 /* ---------- Lanceur ---------- */
 .box{display:flex;flex-direction:column;height:100%;border:1px solid var(--edge);border-radius:var(--radius);background:var(--glass)}

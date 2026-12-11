@@ -164,6 +164,7 @@ pub fn unregister_appbar() {
 /// Tout remettre comme avant (sortie normale, Ctrl+C, panique).
 pub fn cleanup() {
     unregister_appbar();
+    crate::genie::restore_system_animation();
     if HIDDEN.load(Ordering::SeqCst) || state_file().map_or(false, |f| f.exists()) {
         restore_taskbar();
     }
@@ -234,3 +235,26 @@ pub fn send_combo(keys: &[u16]) {
 }
 
 pub const VK_LWIN: u16 = 0x5B;
+
+// ---------- Corbeille ----------
+
+/// Nombre d'éléments dans la corbeille (tous lecteurs).
+pub fn recycle_bin_count() -> i64 {
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    unsafe {
+        if SHQueryRecycleBinW(windows::core::PCWSTR::null(), &mut info).is_ok() {
+            info.i64NumItems
+        } else {
+            0
+        }
+    }
+}
+
+/// Vide la corbeille (Windows demande confirmation).
+pub fn empty_recycle_bin(owner: HWND) {
+    use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
+    unsafe {
+        let _ = SHEmptyRecycleBinW(Some(owner), windows::core::PCWSTR::null(), 0);
+    }
+}
