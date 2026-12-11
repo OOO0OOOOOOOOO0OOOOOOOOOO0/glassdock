@@ -2,8 +2,13 @@ name: build-windows
 
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -21,3 +26,37 @@ jobs:
         with:
           name: glassdock-windows
           path: src-tauri/target/release/glassdock.exe
+
+  # Lance réellement GlassDock sur Windows et publie des captures d'écran.
+  smoke-test:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: glassdock-windows
+      - name: Lancer GlassDock
+        shell: pwsh
+        run: ./.github/smoke-test.ps1 -Exe "$PWD/glassdock.exe" -Out smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-test
+          path: smoke/
+
+  # Sur un tag vX.Y.Z : crée la release GitHub avec le .exe.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, smoke-test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: glassdock-windows
+      - name: Publier la release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" glassdock.exe \
+            --repo "$GITHUB_REPOSITORY" --title "GlassDock $GITHUB_REF_NAME" --generate-notes
