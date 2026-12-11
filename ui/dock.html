@@ -1,24 +1,155 @@
 <!doctype html><html lang="fr"><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"><title>Dock</title></head>
-<body><div class="dock" id="dock"></div>
+<body>
+<div class="dock" id="dock">
+  <button class="sys" id="start" title="Démarrer (clic droit : menu GlassDock)">
+    <svg viewBox="0 0 24 24"><g fill="currentColor"><circle cx="5" cy="5" r="2"/><circle cx="12" cy="5" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="12" cy="19" r="2"/><circle cx="19" cy="19" r="2"/></g></svg>
+  </button>
+  <button class="sys" id="search" title="Rechercher (Alt+Espace)">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg>
+  </button>
+  <div class="sep"></div>
+  <div class="apps" id="apps"></div>
+  <div class="sep"></div>
+  <button class="sys" id="quick" title="Paramètres rapides : réseau, son, batterie (Win+A)">
+    <svg viewBox="0 0 32 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 9a11 11 0 0 1 14 0M4.8 12.3a7 7 0 0 1 8.4 0M7.6 15.6a3 3 0 0 1 2.8 0"/><circle cx="9" cy="19" r=".6" fill="currentColor"/><path d="M20 10h2.5l3.5-3v12l-3.5-3H20z"/><path d="M28.5 9.5a4.5 4.5 0 0 1 0 7"/></svg>
+  </button>
+  <button class="clock" id="clock" title="Notifications et calendrier (Win+N)"><span id="time"></span><span id="date"></span></button>
+  <button class="peek" id="desktop" title="Afficher le bureau"></button>
+</div>
 <script>
 const { invoke } = window.__TAURI__.core, { listen } = window.__TAURI__.event;
-const dock = document.getElementById('dock');
+const dock = document.getElementById('dock'), apps = document.getElementById('apps');
+const els = new Map();
+let items = [];
+
+document.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('mousedown', e => { if (e.button === 1) e.preventDefault(); }); // pas d'autoscroll
+
 const hue = s => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
-async function render() {
-  const items = await invoke('get_pinned');
-  dock.innerHTML = '';
-  for (const it of items) {
-    const b = document.createElement('button');
-    b.className = 'tile';
-    b.title = it.name + ' (clic droit : retirer)';
-    b.textContent = [...it.name][0].toUpperCase();
+const $ = id => document.getElementById(id);
+$('start').onclick = () => invoke('shell_action', { action: 'start' });
+$('start').oncontextmenu = () => invoke('shell_action', { action: 'menu' });
+$('search').onclick = () => invoke('shell_action', { action: 'launcher' });
+$('quick').onclick = () => invoke('shell_action', { action: 'quick' });
+$('clock').onclick = () => invoke('shell_action', { action: 'notif' });
+$('desktop').onclick = () => invoke('shell_action', { action: 'desktop' });
+dock.oncontextmenu = e => { if (e.target === dock || e.target.classList.contains('sep')) invoke('shell_action', { action: 'menu' }); };
+
+// ---- Horloge
+function tick() {
+  const d = new Date();
+  $('time').textContent = d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  $('date').textContent = d.toLocaleDateString('fr-FR');
+}
+tick(); setInterval(tick, 1000);
+
+// ---- Icônes d'applis (mise à jour incrémentale : pas de clignotement)
+function setIcon(b, it) {
+  if (b._icon === it.icon && b._name === it.name) return;
+  b._icon = it.icon; b._name = it.name;
+  const ic = b.querySelector('.ic');
+  ic.innerHTML = '';
+  if (it.icon) {
+    const img = document.createElement('img');
+    img.src = it.icon; img.draggable = false; img.alt = '';
+    ic.append(img);
+    ic.style.background = '';
+    ic.classList.remove('letter');
+  } else {
     const h = hue(it.name);
-    b.style.background = `linear-gradient(145deg,hsla(${h},55%,62%,.8),hsla(${h},55%,36%,.8))`;
-    b.onclick = () => invoke('launch', { path: it.path });
-    b.oncontextmenu = e => { e.preventDefault(); invoke('unpin', { path: it.path }); };
-    dock.append(b);
+    ic.textContent = ([...it.name][0] || '?').toUpperCase();
+    ic.classList.add('letter');
+    ic.style.background = `linear-gradient(145deg,hsla(${h},55%,62%,.9),hsla(${h},55%,36%,.9))`;
   }
 }
-render();
-listen('pinned-changed', render);
+
+function tileFor(it) {
+  let b = els.get(it.id);
+  if (!b) {
+    b = document.createElement('button');
+    b.className = 'tile';
+    b.innerHTML = '<span class="ic"></span><span class="dot"></span>';
+    b.addEventListener('click', () => {
+      if (b._dragged) { b._dragged = false; return; }
+      invoke('activate_item', { id: b.dataset.id });
+    });
+    b.addEventListener('auxclick', e => { if (e.button === 1) invoke('new_instance', { id: b.dataset.id }); });
+    b.addEventListener('contextmenu', e => { e.stopPropagation(); invoke('item_menu', { id: b.dataset.id }); });
+    enableDrag(b);
+    els.set(it.id, b);
+  }
+  b.dataset.id = it.id;
+  b._pinned = it.pinned;
+  setIcon(b, it);
+  const n = it.windows.length;
+  b.classList.toggle('running', n > 0);
+  b.classList.toggle('active', it.active);
+  b.classList.toggle('multi', n > 1);
+  b.title = it.name + (n === 1 && it.windows[0].title && it.windows[0].title !== it.name ? '\n' + it.windows[0].title
+    : n > 1 ? `\n${n} fenêtres` : '');
+  return b;
+}
+
+function render(list) {
+  items = list;
+  const keep = new Set(list.map(i => i.id));
+  for (const [id, el] of els) if (!keep.has(id)) { el.remove(); els.delete(id); }
+  let firstRun = true;
+  list.forEach((it, i) => {
+    const b = tileFor(it);
+    b.classList.toggle('gap', !it.pinned && firstRun && i > 0);
+    if (!it.pinned) firstRun = false;
+    if (apps.children[i] !== b) apps.insertBefore(b, apps.children[i] || null);
+  });
+}
+
+// ---- Réorganiser les épingles par glisser-déposer
+function enableDrag(b) {
+  let start = null, moved = false;
+  b.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || !b._pinned) return;
+    start = e.clientX; moved = false;
+    b.setPointerCapture(e.pointerId);
+  });
+  b.addEventListener('pointermove', e => {
+    if (start === null) return;
+    const dx = e.clientX - start;
+    if (!moved && Math.abs(dx) < 6) return;
+    moved = true;
+    b.classList.add('dragging');
+    b.style.transform = `translateX(${dx}px)`;
+  });
+  const end = e => {
+    if (start === null) return;
+    start = null;
+    b.classList.remove('dragging');
+    b.style.transform = '';
+    if (!moved) return;
+    b._dragged = true;
+    const pinned = [...apps.children].filter(t => t._pinned);
+    const from = pinned.indexOf(b);
+    let to = pinned.findIndex(t => { const r = t.getBoundingClientRect(); return e.clientX < r.left + r.width / 2; });
+    if (to === -1) to = pinned.length;
+    if (to > from) to--;
+    if (from !== -1 && to !== from) invoke('reorder_pinned', { from, to });
+    setTimeout(() => (b._dragged = false), 50);
+  };
+  b.addEventListener('pointerup', end);
+  b.addEventListener('pointercancel', end);
+}
+
+// ---- Le dock prend exactement la largeur de son contenu
+let lastW = 0;
+new ResizeObserver(() => {
+  const w = Math.ceil(dock.getBoundingClientRect().width);
+  if (w && Math.abs(w - lastW) >= 1) { lastW = w; invoke('set_dock_width', { width: w }); }
+}).observe(dock);
+
+invoke('get_settings').then(s => {
+  const [r, g, b, a] = s.tint;
+  if (s.blur === 'blur') document.body.style.setProperty('--glass', `rgba(${r},${g},${b},${(a / 255).toFixed(2)})`);
+  if (s.blur === 'none') document.body.style.setProperty('--glass', `rgba(${r},${g},${b},.94)`);
+});
+invoke('get_dock').then(render);
+listen('dock-changed', e => render(e.payload));
 </script></body></html>
