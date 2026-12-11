@@ -10,9 +10,9 @@ use std::ffi::c_void;
 use windows::core::{s, w, BOOL};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 #[repr(C)]
@@ -73,6 +73,17 @@ pub fn round_region(h: HWND, w: i32, hgt: i32, radius: i32) {
         );
         let none: u32 = 0xFFFF_FFFE;
         let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &none as *const _ as *const c_void, 4);
+        // Le flou / la teinte de SetWindowCompositionAttribute ignorent la région de la fenêtre :
+        // leur forme vient de la zone "blur behind" (que Tauri règle sur une région vide).
+        let blur = CreateRoundRectRgn(0, 0, w + 1, hgt + 1, radius * 2, radius * 2);
+        let bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: true.into(),
+            hRgnBlur: blur,
+            fTransitionOnMaximized: false.into(),
+        };
+        let _ = DwmEnableBlurBehindWindow(h, &bb);
+        let _ = DeleteObject(blur.into());
         let rgn = CreateRoundRectRgn(0, 0, w + 1, hgt + 1, radius * 2, radius * 2);
         SetWindowRgn(h, Some(rgn), true);
     }
