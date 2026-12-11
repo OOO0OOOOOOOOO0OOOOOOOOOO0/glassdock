@@ -3,7 +3,8 @@
   "windows": [
     "dock",
     "launcher",
-    "fx"
+    "fx",
+    "bar"
   ],
   "permissions": [
     "core:default"

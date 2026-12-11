@@ -13,10 +13,24 @@
     },
     "windows": [
       {
+        "label": "bar",
+        "url": "bar.html",
+        "width": 400,
+        "height": 74,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "focus": false
+      },
+      {
         "label": "dock",
         "url": "dock.html",
         "width": 480,
-        "height": 78,
+        "height": 160,
         "visible": false,
         "decorations": false,
         "transparent": true,

@@ -258,3 +258,23 @@ pub fn empty_recycle_bin(owner: HWND) {
         let _ = SHEmptyRecycleBinW(Some(owner), windows::core::PCWSTR::null(), 0);
     }
 }
+
+/// Windows est-il en thème clair pour les applis ?
+pub fn system_light_theme() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut v: u32 = 0;
+    let mut size = 4u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            windows::core::w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut std::ffi::c_void),
+            Some(&mut size),
+        )
+        .is_ok()
+            && v == 1
+    }
+}

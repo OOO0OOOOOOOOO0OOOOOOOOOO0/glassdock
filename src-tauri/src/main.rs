@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
-    GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WS_EX_NOACTIVATE,
+    GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
 
@@ -79,6 +79,12 @@ struct Settings {
     show_minimized: bool,
     show_trash: bool,
     show_clock: bool,
+    /// Grossissement des icônes sous la souris, comme sur macOS.
+    magnification: bool,
+    /// Taille max d'une icône grossie (multiple de icon_size).
+    magnify_scale: f64,
+    /// "auto" (suit Windows), "light", "dark" ou "custom" (utilise `tint`).
+    theme: String,
 }
 
 impl Default for Settings {
@@ -101,6 +107,9 @@ impl Default for Settings {
             show_minimized: true,
             show_trash: true,
             show_clock: true,
+            magnification: true,
+            magnify_scale: 1.75,
+            theme: "auto".into(),
         }
     }
 }
@@ -117,12 +126,36 @@ struct UiSettings {
     show_minimized: bool,
     show_trash: bool,
     show_clock: bool,
+    magnification: bool,
+    magnify_scale: f64,
+    /// Thème résolu : "light" ou "dark".
+    theme: String,
+    headroom: f64,
 }
 
 impl Settings {
+    /// Hauteur de la barre (verre) : marges + icône + points des applis ouvertes.
     fn dock_height(&self) -> f64 {
-        // marge haute (rebond) + icône + points des applis ouvertes
-        self.icon_size + 26.0
+        self.icon_size + 22.0
+    }
+    /// Espace transparent au-dessus de la barre : icônes grossies, rebond, étiquette.
+    fn headroom(&self) -> f64 {
+        let grow = if self.magnification { self.icon_size * (self.magnify_scale.clamp(1.0, 3.0) - 1.0) } else { 12.0 };
+        grow + 44.0
+    }
+    /// Thème et teinte du verre effectifs.
+    fn look(&self) -> (String, [u8; 4]) {
+        let light = match self.theme.as_str() {
+            "light" => true,
+            "dark" => false,
+            "custom" => return ("dark".into(), self.tint),
+            _ => shell::system_light_theme(),
+        };
+        if light {
+            ("light".into(), [242, 242, 247, 70])
+        } else {
+            ("dark".into(), [36, 36, 42, 96])
+        }
     }
 }
 
@@ -207,6 +240,16 @@ struct DockState {
     launchpad: Icon,
 }
 
+/// Géométrie courante, en pixels physiques écran.
+#[derive(Default, Clone, Copy)]
+struct Geo {
+    scale: f64,
+    content: RECT,
+    bar_y: i32,
+    bar_h: i32,
+    bar: RECT,
+}
+
 #[derive(Default)]
 struct Live {
     wins: Vec<tasks::Win>,
@@ -229,7 +272,11 @@ struct AppState {
     dirty: AtomicBool,
     dock_hwnd: AtomicIsize,
     fx_hwnd: AtomicIsize,
-    dock_width: Mutex<f64>,
+    /// Fenêtre « verre » (flou) sous la barre ; les icônes sont dans la fenêtre dock, transparente.
+    bar_hwnd: AtomicIsize,
+    /// Position de la barre dans la fenêtre dock (x, largeur) en px logiques, envoyée par l'interface.
+    bar_css: Mutex<(f64, f64)>,
+    geo: Mutex<Geo>,
     /// Dossier d'icônes personnelles : <nom de l'exe>.png (prioritaire sur tout le reste).
     icons_dir: PathBuf,
 }
@@ -548,6 +595,8 @@ fn layout_fx(s: &AppState) {
 }
 
 /// À appeler sur le thread principal.
+/// Place les fenêtres : dock (icônes, toute la largeur de l'écran, transparente) au-dessus de la
+/// fenêtre « verre » (flou, juste la barre). À appeler sur le thread principal.
 fn layout_dock(app: &AppHandle) {
     let s = app.state::<AppState>();
     let Some(w) = app.get_webview_window("dock") else { return };
@@ -557,21 +606,96 @@ fn layout_dock(app: &AppHandle) {
     }
     let scale = w.scale_factor().unwrap_or(1.0);
     let mon: RECT = shell::primary_monitor_rect();
-    let width = (*s.dock_width.lock().unwrap() * scale).round() as i32;
-    let height = (s.settings.dock_height() * scale).round() as i32;
+    let bar_h = (s.settings.dock_height() * scale).round() as i32;
+    let head = (s.settings.headroom() * scale).round() as i32;
     let margin = (s.settings.bottom_margin * scale).round() as i32;
     let bottom = if s.settings.reserve_space {
-        shell::register_appbar(h, mon, height + margin * 2)
+        shell::register_appbar(h, mon, bar_h + margin * 2)
     } else {
         mon.bottom
     };
-    let x = mon.left + (mon.right - mon.left - width) / 2;
-    let y = bottom - margin - height;
-    unsafe {
-        let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE);
+    let bar_y = bottom - margin - bar_h;
+    let content = RECT { left: mon.left, top: bar_y - head, right: mon.right, bottom: bar_y + bar_h };
+    {
+        let mut g = s.geo.lock().unwrap();
+        g.scale = scale;
+        g.content = content;
+        g.bar_y = bar_y;
+        g.bar_h = bar_h;
     }
-    glass::round_region(h, width, height, (s.settings.corner_radius * scale).round() as i32);
+    place_bar(&s, true);
+    unsafe {
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_TOPMOST),
+            content.left,
+            content.top,
+            content.right - content.left,
+            content.bottom - content.top,
+            SWP_NOACTIVATE,
+        );
+    }
     layout_fx(&s);
+}
+
+/// Replace la fenêtre « verre » sous la barre (appelé à chaque image pendant le grossissement).
+fn place_bar(s: &AppState, zorder: bool) {
+    let bh = win::hwnd(s.bar_hwnd.load(Ordering::SeqCst));
+    let (x, w) = *s.bar_css.lock().unwrap();
+    let mut g = s.geo.lock().unwrap();
+    if g.scale == 0.0 {
+        return;
+    }
+    let r = RECT {
+        left: g.content.left + (x * g.scale).round() as i32,
+        top: g.bar_y,
+        right: g.content.left + ((x + w) * g.scale).round() as i32,
+        bottom: g.bar_y + g.bar_h,
+    };
+    g.bar = r;
+    let scale = g.scale;
+    drop(g);
+    if bh.is_invalid() {
+        return;
+    }
+    let flags = if zorder { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_NOZORDER };
+    unsafe {
+        let _ = SetWindowPos(bh, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+    }
+    glass::round_region(bh, r.right - r.left, r.bottom - r.top, (s.settings.corner_radius * scale).round() as i32);
+}
+
+/// Les zones transparentes du dock laissent passer les clics : la fenêtre ne devient « cliquable »
+/// que quand la souris est sur la barre (puis sur les icônes grossies, tant qu'elle reste dessus).
+fn hover_watch(app: AppHandle) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, WS_EX_TRANSPARENT};
+    let mut hot = false;
+    loop {
+        std::thread::sleep(Duration::from_millis(12));
+        let s = app.state::<AppState>();
+        let h = win::hwnd(s.dock_hwnd.load(Ordering::SeqCst));
+        let g = *s.geo.lock().unwrap();
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if h.is_invalid() || g.scale == 0.0 || unsafe { GetCursorPos(&mut pt) }.is_err() {
+            continue;
+        }
+        let pad = (s.settings.icon_size * g.scale) as i32;
+        let in_bar = pt.x >= g.bar.left && pt.x < g.bar.right && pt.y >= g.bar.top - 2 && pt.y <= g.content.bottom + 8;
+        let in_zone = pt.x >= g.bar.left - pad && pt.x < g.bar.right + pad && pt.y >= g.content.top && pt.y <= g.content.bottom + 8;
+        let now = if hot { in_zone } else { in_bar };
+        // On réaffirme le style à chaque tour : Tao peut le recalculer.
+        unsafe {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            let want = if now { ex & !(WS_EX_TRANSPARENT.0 as isize) } else { ex | WS_EX_TRANSPARENT.0 as isize };
+            if want != ex {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, want);
+            }
+        }
+        if now != hot {
+            hot = now;
+            let _ = app.emit_to("dock", "dock-hover", hot);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Boucle de surveillance
@@ -646,8 +770,12 @@ fn poller(app: AppHandle) {
             if fs != fs_hidden {
                 fs_hidden = fs;
                 let fx = win::hwnd(s.fx_hwnd.load(Ordering::SeqCst));
+                let bar = win::hwnd(s.bar_hwnd.load(Ordering::SeqCst));
                 unsafe {
                     let _ = ShowWindowAsync(dock, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                    if !bar.is_invalid() {
+                        let _ = ShowWindowAsync(bar, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                    }
                     if !fx.is_invalid() {
                         let _ = ShowWindowAsync(fx, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
                     }
@@ -713,7 +841,11 @@ fn get_settings(s: State<AppState>) -> UiSettings {
     let st = &s.settings;
     UiSettings {
         blur: st.blur.clone(),
-        tint: st.tint,
+        tint: st.look().1,
+        magnification: st.magnification,
+        magnify_scale: st.magnify_scale.clamp(1.0, 3.0),
+        theme: st.look().0,
+        headroom: st.headroom(),
         icon_size: st.icon_size,
         corner_radius: st.corner_radius,
         genie: st.genie,
@@ -986,17 +1118,17 @@ fn shell_action(app: AppHandle, action: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Le dock mesure son contenu et demande la largeur exacte.
+/// L'interface donne la position de la barre (elle s'élargit pendant le grossissement).
 #[tauri::command]
-fn set_dock_width(app: AppHandle, s: State<AppState>, width: f64) {
-    let w = width.clamp(120.0, 4000.0);
-    let mut cur = s.dock_width.lock().unwrap();
-    if (*cur - w).abs() < 0.5 {
-        return;
+fn set_bar(s: State<AppState>, x: f64, width: f64) {
+    {
+        let mut cur = s.bar_css.lock().unwrap();
+        if (cur.0 - x).abs() < 0.25 && (cur.1 - width).abs() < 0.25 {
+            return;
+        }
+        *cur = (x, width.clamp(60.0, 8000.0));
     }
-    *cur = w;
-    drop(cur);
-    layout_dock(&app);
+    place_bar(&s, false);
 }
 
 fn do_pin(s: &AppState, item: Item) {
@@ -1228,6 +1360,10 @@ fn main() {
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_else(default_pinned);
             let est_width = (pinned.len() as f64 + 4.0) * (settings.icon_size + 8.0) + 100.0;
+            let mon_w = {
+                let m = shell::primary_monitor_rect();
+                (m.right - m.left) as f64 / app.get_webview_window("dock").and_then(|d| d.scale_factor().ok()).unwrap_or(1.0)
+            };
             let icons_dir = dir.join("icons");
             let _ = fs::create_dir_all(&icons_dir);
             macicons::init(dir.join("macosicons-cache"), &settings.macosicons_api_key, settings.macosicons_monthly_limit);
@@ -1246,7 +1382,9 @@ fn main() {
                 dirty: AtomicBool::new(true),
                 dock_hwnd: AtomicIsize::new(dock_hwnd),
                 fx_hwnd: AtomicIsize::new(0),
-                dock_width: Mutex::new(est_width),
+                bar_hwnd: AtomicIsize::new(0),
+                bar_css: Mutex::new(((mon_w - est_width) / 2.0, est_width)),
+                geo: Mutex::new(Geo::default()),
                 icons_dir,
             });
 
@@ -1273,15 +1411,31 @@ fn main() {
                 }
             }
 
-            // Verre + coins arrondis.
-            glass::apply_blur(win::hwnd(dock_hwnd), &settings.blur, settings.tint);
+            // Fenêtre « verre » : le flou de la barre, sans contenu ni clics.
+            let (_, tint) = settings.look();
+            if let Some(bar) = app.get_webview_window("bar") {
+                let bh = win::hwnd(bar.hwnd()?.0 as isize);
+                let _ = bar.set_ignore_cursor_events(true);
+                unsafe {
+                    let ex = GetWindowLongPtrW(bh, GWL_EXSTYLE);
+                    SetWindowLongPtrW(bh, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize);
+                }
+                glass::apply_blur(bh, &settings.blur, tint);
+                app.state::<AppState>().bar_hwnd.store(win::hval(bh), Ordering::SeqCst);
+            }
+            // Fenêtre des icônes : transparente, laisse passer les clics hors de la barre.
+            let _ = dock.set_ignore_cursor_events(true);
             layout_dock(app.handle());
             // show() de Tauri (et pas ShowWindow) : rend aussi le WebView2 visible.
+            if let Some(bar) = app.get_webview_window("bar") {
+                let _ = bar.show();
+            }
             let _ = dock.show();
+            layout_dock(app.handle());
 
             if let Some(l) = app.get_webview_window("launcher") {
                 let lh = win::hwnd(l.hwnd()?.0 as isize);
-                glass::apply_blur(lh, &settings.blur, settings.tint);
+                glass::apply_blur(lh, &settings.blur, tint);
                 let sz = l.outer_size()?;
                 let r = (RADIUS * l.scale_factor().unwrap_or(1.0)).round() as i32;
                 glass::round_corners(lh, sz.width as i32, sz.height as i32, r);
@@ -1300,6 +1454,8 @@ fn main() {
             });
             let h = app.handle().clone();
             std::thread::spawn(move || poller(h));
+            let h = app.handle().clone();
+            std::thread::spawn(move || hover_watch(h));
 
             if let Err(e) = app.global_shortcut().register(settings.hotkey.as_str()) {
                 eprintln!("Raccourci {} indisponible : {e}", settings.hotkey);
@@ -1317,7 +1473,7 @@ fn main() {
             new_instance,
             item_menu,
             shell_action,
-            set_dock_width,
+            set_bar,
             pin,
             unpin,
             reorder_pinned,

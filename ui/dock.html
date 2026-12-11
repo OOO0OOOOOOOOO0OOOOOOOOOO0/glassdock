@@ -1,19 +1,20 @@
-<!doctype html><html lang="fr"><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"><title>Dock</title></head>
-<body>
+<!doctype html><html lang="fr" class="dark"><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"><title>Dock</title></head>
+<body class="dockpage">
+<div class="label" id="label"></div>
 <div class="dock" id="dock">
   <div class="apps" id="apps"></div>
   <div class="sep" id="sep-min"></div>
   <div class="apps" id="mins"></div>
-  <button class="tile" id="trash" title="Corbeille"><span class="ic"></span></button>
+  <button class="tile" id="trash"><span class="ic"></span></button>
   <div class="sep" id="sep-clock"></div>
-  <button class="clock" id="clock" title="Notifications et calendrier (Win+N) — clic droit : paramètres rapides"><span id="time"></span><span id="date"></span></button>
+  <button class="clock" id="clock"><span id="time"></span><span id="date"></span></button>
 </div>
 <script>
 const { invoke } = window.__TAURI__.core, { listen, emitTo } = window.__TAURI__.event;
 const $ = id => document.getElementById(id);
-const dock = $('dock'), apps = $('apps'), mins = $('mins');
+const dock = $('dock'), apps = $('apps'), mins = $('mins'), label = $('label');
 const els = new Map(), minEls = new Map();
-let S = { genie: true, genie_ms: 560, icon_size: 52, show_clock: true, show_trash: true, show_minimized: true };
+let S = { genie: true, genie_ms: 560, icon_size: 52, magnification: true, magnify_scale: 1.75, show_clock: true };
 let state = { apps: [], minimized: [], trash: null, launchpad: {} };
 
 document.addEventListener('contextmenu', e => e.preventDefault());
@@ -30,19 +31,42 @@ function tick() {
 tick(); setInterval(tick, 1000);
 clock.onclick = () => invoke('shell_action', { action: 'notif' });
 clock.oncontextmenu = e => { e.stopPropagation(); invoke('shell_action', { action: 'quick' }); };
+clock._label = 'Notifications (clic droit : réglages rapides)';
 
 // ---- Icônes
 const hue = s => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
-const LAUNCHPAD_SVG = `<svg viewBox="0 0 100 100"><defs><linearGradient id="lp" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5b6170"/><stop offset="1" stop-color="#2a2d36"/></linearGradient></defs>
-  <rect x="2" y="2" width="96" height="96" rx="22" fill="url(#lp)"/>${[0,1,2].map(r => [0,1,2].map(c =>
-  `<rect x="${20 + c * 22}" y="${20 + r * 22}" width="16" height="16" rx="4" fill="hsl(${(r * 3 + c) * 40},80%,62%)"/>`).join('')).join('')}</svg>`;
-const TRASH_SVG = full => `<svg viewBox="0 0 100 100"><defs><linearGradient id="tr${full ? 1 : 0}" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#d9dce3"/><stop offset=".5" stop-color="#f6f7f9"/><stop offset="1" stop-color="#c9ccd4"/></linearGradient></defs>
-  ${full ? '<path d="M30 22 46 10l14 8 12-4 2 12H28z" fill="#e8e3d4" stroke="#b9b39f"/>' : ''}
-  <path d="M22 24h56l-6 66a6 6 0 0 1-6 5H34a6 6 0 0 1-6-5z" fill="url(#tr${full ? 1 : 0})" stroke="#9fa3ad" stroke-width="1.5"/>
-  ${[34, 44, 56, 66].map(x => `<path d="M${x} 32 ${x + (x - 50) * .08} 86" stroke="#a7abb4" stroke-width="2"/>`).join('')}
-  <ellipse cx="50" cy="24" rx="29" ry="5" fill="#b8bcc5" stroke="#8f939d"/></svg>`;
+const LAUNCHPAD_SVG = `<svg viewBox="0 0 100 100"><defs><linearGradient id="lp" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#eef0f4"/><stop offset="1" stop-color="#c9cdd6"/></linearGradient></defs>
+  <rect x="4" y="4" width="92" height="92" rx="21" fill="url(#lp)"/>${[0,1,2].map(r => [0,1,2].map(c =>
+  `<rect x="${19 + c * 23}" y="${19 + r * 23}" width="17" height="17" rx="5" fill="hsl(${(r * 3 + c) * 40 + 200},75%,${58 - r * 4}%)"/>`).join('')).join('')}</svg>`;
+const TRASH_SVG = full => `<svg viewBox="0 0 100 100"><defs><linearGradient id="tr${+full}" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#cfd3da"/><stop offset=".5" stop-color="#f7f8fa"/><stop offset="1" stop-color="#bfc3cb"/></linearGradient></defs>
+  ${full ? '<path d="M30 24 44 9l16 9 13-5 3 13H28z" fill="#ece7d8" stroke="#b8b29e"/>' : ''}
+  <path d="M22 25h56l-6 64a6 6 0 0 1-6 6H34a6 6 0 0 1-6-6z" fill="url(#tr${+full})" stroke="#9da1ab" stroke-width="1.4" opacity=".92"/>
+  ${[34, 44, 56, 66].map(x => `<path d="M${x} 33 ${x + (x - 50) * .08} 86" stroke="#a9adb6" stroke-width="2"/>`).join('')}
+  <ellipse cx="50" cy="25" rx="29" ry="5" fill="#b9bdc6" stroke="#8e929c"/></svg>`;
 
-/** Remplit `ic` : icône macOS (déjà carrée arrondie), icône Windows (posée sur une plaque), SVG ou lettre. */
+// Icône Windows : couleur dominante → plaque teintée façon icône macOS.
+function tintPlate(ic, img) {
+  try {
+    const c = document.createElement('canvas'); c.width = c.height = 16;
+    const g = c.getContext('2d'); g.drawImage(img, 0, 0, 16, 16);
+    const d = g.getImageData(0, 0, 16, 16).data;
+    let r = 0, gg = 0, b = 0, n = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 160) { r += d[i]; gg += d[i + 1]; b += d[i + 2]; n++; }
+    if (!n) return;
+    r /= n; gg /= n; b /= n;
+    const mx = Math.max(r, gg, b) / 255, mn = Math.min(r, gg, b) / 255, l = (mx + mn) / 2;
+    let h = 0, s = 0;
+    if (mx !== mn) {
+      const dd = mx - mn; s = l > .5 ? dd / (2 - mx - mn) : dd / (mx + mn);
+      const R = r / 255, G = gg / 255, B = b / 255;
+      h = mx === R ? (G - B) / dd + (G < B ? 6 : 0) : mx === G ? (B - R) / dd + 2 : (R - G) / dd + 4; h *= 60;
+    }
+    const sat = Math.round(Math.min(70, s * 100));
+    ic.style.background = `linear-gradient(180deg,hsl(${h | 0},${sat}%,96%),hsl(${h | 0},${sat}%,84%))`;
+  } catch { /* image d'une autre origine sans CORS : plaque neutre */ }
+}
+
+/** Remplit `ic` : icône macOS (déjà carrée arrondie), icône Windows (sur plaque teintée), SVG ou lettre. */
 function setIcon(ic, icon, name, fallbackSvg) {
   const key = JSON.stringify([icon && icon.url, icon && icon.mac, name, fallbackSvg || '']);
   if (ic._key === key) return;
@@ -52,9 +76,9 @@ function setIcon(ic, icon, name, fallbackSvg) {
   ic.innerHTML = '';
   if (icon && icon.url) {
     const img = new Image();
+    if (!icon.mac) { img.crossOrigin = 'anonymous'; img.onload = () => tintPlate(ic, img); ic.classList.add('plate'); }
     img.src = icon.url; img.draggable = false; img.alt = '';
     ic.append(img);
-    if (!icon.mac) ic.classList.add('plate');
   } else if (fallbackSvg) {
     ic.innerHTML = fallbackSvg;
   } else {
@@ -65,7 +89,7 @@ function setIcon(ic, icon, name, fallbackSvg) {
   }
 }
 
-// ---- Tuiles d'applis
+// ---- Tuiles
 function makeTile(cls) {
   const b = document.createElement('button');
   b.className = 'tile' + (cls ? ' ' + cls : '');
@@ -74,7 +98,7 @@ function makeTile(cls) {
 }
 
 const launchpad = makeTile('launchpad');
-launchpad.title = 'Lanceur (Alt+Espace) — clic droit : menu GlassDock';
+launchpad._label = 'Lanceur';
 launchpad.onclick = () => { bounceOnce(launchpad); invoke('shell_action', { action: 'launcher' }); };
 launchpad.oncontextmenu = e => { e.stopPropagation(); invoke('shell_action', { action: 'menu' }); };
 
@@ -95,14 +119,14 @@ function tileFor(it) {
   }
   b.dataset.id = it.id;
   b._pinned = it.pinned;
+  b._launch = it.launch;
   setIcon(b.querySelector('.ic'), it.icon, it.name);
   const n = it.windows.length;
   b.classList.toggle('running', n > 0);
   b.classList.toggle('active', it.active);
   if (n > 0 && b._n === 0) b.classList.remove('bounce');
   b._n = n;
-  b.title = it.name + (n === 1 && it.windows[0].title && it.windows[0].title !== it.name ? '\n' + it.windows[0].title
-    : n > 1 ? `\n${n} fenêtres` : '');
+  b._label = it.name;
   return b;
 }
 
@@ -113,9 +137,7 @@ function launching(b) {
   clearTimeout(b._bt);
   b._bt = setTimeout(() => b.classList.remove('bounce'), 8000);
 }
-function bounceOnce(b) {
-  b.classList.remove('bounce1'); void b.offsetWidth; b.classList.add('bounce1');
-}
+function bounceOnce(b) { b.classList.remove('bounce1'); void b.offsetWidth; b.classList.add('bounce1'); }
 
 // ---- Fenêtres réduites (vignettes)
 function minFor(m) {
@@ -123,12 +145,12 @@ function minFor(m) {
   if (!b) {
     b = document.createElement('button');
     b.className = 'tile min';
-    b.innerHTML = '<span class="thumb"></span><span class="badge ic"></span>';
+    b.innerHTML = '<span class="ic thumb"></span><span class="badge"></span>';
     b.onclick = () => restoreWithGenie(m.hwnd);
     b.oncontextmenu = e => { e.stopPropagation(); invoke('minimized_menu', { hwnd: m.hwnd }); };
     minEls.set(m.hwnd, b);
   }
-  b.title = m.title;
+  b._label = m.title;
   const th = b.querySelector('.thumb');
   if (th._src !== m.thumb) {
     th._src = m.thumb;
@@ -166,15 +188,87 @@ function render(st) {
   trash.hidden = !st.trash;
   if (st.trash) {
     setIcon(trash.querySelector('.ic'), st.trash.icon, 'Corbeille', TRASH_SVG(st.trash.full));
-    trash.title = st.trash.full ? 'Corbeille (pleine)' : 'Corbeille (vide)';
+    trash._label = 'Corbeille';
   }
   $('sep-min').hidden = !st.trash && !st.minimized.length;
+  restCenters = null;
+  kick();
 }
 $('trash').onclick = () => invoke('trash_action', { action: 'open' });
 $('trash').oncontextmenu = e => { e.stopPropagation(); invoke('trash_action', { action: 'menu' }); };
 
+// ---- Grossissement façon macOS
+// Chaque icône grossit selon sa distance à la souris (calculée sur les positions au repos, pour que
+// la courbe reste stable), la barre s'élargit, et une étiquette apparaît au-dessus de l'icône survolée.
+const tiles = () => [...dock.querySelectorAll('.tile:not([hidden])')];
+let mouseX = null, hot = false, restCenters = null, raf = 0, hoverTile = null;
+function measureRest() {
+  restCenters = new Map();
+  for (const t of tiles()) { const r = t.getBoundingClientRect(); restCenters.set(t, r.left + r.width / 2); }
+}
+function frame() {
+  raf = 0;
+  const base = S.icon_size, M = S.magnification ? S.magnify_scale : 1, range = base * 2.7;
+  if (!restCenters) measureRest();
+  let moving = false;
+  for (const t of tiles()) {
+    const c = restCenters.get(t);
+    let target = 1;
+    if (hot && mouseX !== null && c !== undefined && !dragging) {
+      const d = Math.abs(mouseX - c);
+      if (d < range) target = 1 + (M - 1) * (1 + Math.cos(Math.PI * d / range)) / 2;
+    }
+    const cur = t._s || 1, next = cur + (target - cur) * 0.32;
+    const s = Math.abs(next - target) < 0.002 ? target : next;
+    if (s !== target) moving = true;
+    if (s !== cur || t._px === undefined) {
+      t._s = s;
+      const px = (base * s).toFixed(2) + 'px';
+      t._px = px;
+      t.style.width = px;
+      t.style.setProperty('--sz', px);
+    }
+  }
+  placeLabel();
+  reportBar();
+  if (moving) kick();
+}
+function kick() { if (!raf) raf = requestAnimationFrame(frame); }
+
+function placeLabel() {
+  const t = hot && hoverTile && !dragging ? hoverTile : null;
+  if (!t || !t._label) { label.classList.remove('on'); return; }
+  if (label.textContent !== t._label) label.textContent = t._label;
+  const ic = t.querySelector('.ic') || t;
+  const r = ic.getBoundingClientRect();
+  label.style.left = (r.left + r.width / 2) + 'px';
+  label.style.bottom = (innerHeight - r.top + 10) + 'px';
+  label.classList.add('on');
+}
+
+let lastBar = '';
+function reportBar() {
+  const r = dock.getBoundingClientRect();
+  const key = r.left.toFixed(1) + ':' + r.width.toFixed(1);
+  if (key !== lastBar) { lastBar = key; invoke('set_bar', { x: r.left, width: r.width }); }
+}
+
+document.addEventListener('mousemove', e => {
+  mouseX = e.clientX;
+  hoverTile = e.target.closest ? e.target.closest('.tile, .clock') : null;
+  kick();
+});
+document.addEventListener('mouseleave', () => { mouseX = null; hoverTile = null; kick(); });
+listen('dock-hover', e => {
+  hot = e.payload;
+  if (!hot) { mouseX = null; hoverTile = null; }
+  else if (!restCenters) measureRest();
+  kick();
+});
+new ResizeObserver(() => { if (!hot) restCenters = null; kick(); }).observe(dock);
+addEventListener('resize', () => { restCenters = null; kick(); });
+
 // ---- Effet génie (dessiné par la fenêtre transparente « fx »)
-// Rectangle d'un élément du dock en pixels physiques, dans le repère de l'écran principal.
 function screenRect(el, dockRect) {
   const r = el.getBoundingClientRect(), d = devicePixelRatio;
   return [dockRect[0] + r.left * d, dockRect[1] + r.top * d, dockRect[0] + r.right * d, dockRect[1] + r.bottom * d];
@@ -185,9 +279,8 @@ function slotFor(hwnd) {
   const it = state.apps.find(a => a.windows.some(w => w.hwnd === hwnd));
   return it ? els.get(it.id) : null;
 }
-const slotTarget = slot => slot.classList.contains('min') ? slot.querySelector('.thumb') : slot.querySelector('.ic');
+const slotTarget = slot => slot.querySelector('.ic');
 
-// Une fenêtre vient d'être réduite : elle « coule » dans sa vignette.
 listen('genie', e => {
   const p = e.payload, slot = slotFor(p.hwnd);
   if (!slot) return;
@@ -195,7 +288,6 @@ listen('genie', e => {
   emitTo('fx', 'genie-run', { img: p.img, win: p.from, slot: screenRect(slotTarget(slot), p.dock), dir: 'min', ms: S.genie_ms });
   setTimeout(() => slot.classList.remove('arriving'), S.genie_ms - 60);
 });
-// Restaurer : l'image ressort de la vignette, puis la vraie fenêtre réapparaît.
 async function restoreWithGenie(hwnd) {
   const slot = slotFor(hwnd);
   const info = S.genie && slot ? await invoke('genie_restore_info', { hwnd }) : null;
@@ -205,57 +297,70 @@ async function restoreWithGenie(hwnd) {
   setTimeout(() => invoke('show_window', { hwnd }), S.genie_ms - 30);
 }
 
-// ---- Réorganiser les épingles par glisser-déposer
+// ---- Glisser : réordonner les épingles, ou tirer une icône hors du dock pour la retirer (« pouf »)
+let dragging = false;
+function poof(x, y) {
+  const p = document.createElement('div');
+  p.className = 'poof';
+  p.style.left = x + 'px'; p.style.top = y + 'px';
+  document.body.append(p);
+  setTimeout(() => p.remove(), 600);
+}
 function enableDrag(b) {
-  let start = null, moved = false;
+  let sx = null, sy = 0, moved = false;
   b.addEventListener('pointerdown', e => {
     if (e.button !== 0 || !b._pinned) return;
-    start = e.clientX; moved = false;
+    sx = e.clientX; sy = e.clientY; moved = false;
     b.setPointerCapture(e.pointerId);
   });
   b.addEventListener('pointermove', e => {
-    if (start === null) return;
-    const dx = e.clientX - start;
-    if (!moved && Math.abs(dx) < 6) return;
-    moved = true;
+    if (sx === null) return;
+    const dx = e.clientX - sx, dy = Math.min(0, e.clientY - sy);
+    if (!moved && Math.hypot(dx, dy) < 6) return;
+    moved = true; dragging = true;
     b.classList.add('dragging');
-    b.style.transform = `translateX(${dx}px)`;
+    b.classList.toggle('removing', dy < -S.icon_size * 1.1);
+    b.style.transform = `translate(${dx}px,${dy}px)`;
+    kick();
   });
   const end = e => {
-    if (start === null) return;
-    start = null;
-    b.classList.remove('dragging');
+    if (sx === null) return;
+    const dy = e.clientY - sy;
+    sx = null; dragging = false;
+    const removing = b.classList.contains('removing');
+    b.classList.remove('dragging', 'removing');
     b.style.transform = '';
+    kick();
     if (!moved) return;
     b._dragged = true;
+    setTimeout(() => (b._dragged = false), 50);
+    if (removing && dy < -S.icon_size * 1.1) {
+      poof(e.clientX, e.clientY);
+      b.style.visibility = 'hidden';
+      invoke('unpin', { path: b._launch });
+      return;
+    }
     const pinned = [...apps.children].filter(t => t._pinned);
     const from = pinned.indexOf(b);
     let to = pinned.findIndex(t => { const r = t.getBoundingClientRect(); return e.clientX < r.left + r.width / 2; });
     if (to === -1) to = pinned.length;
     if (to > from) to--;
     if (from !== -1 && to !== from) invoke('reorder_pinned', { from, to });
-    setTimeout(() => (b._dragged = false), 50);
   };
   b.addEventListener('pointerup', end);
   b.addEventListener('pointercancel', end);
 }
 
-// ---- Le dock prend exactement la largeur de son contenu
-let lastW = 0;
-new ResizeObserver(() => {
-  const w = Math.ceil(dock.getBoundingClientRect().width);
-  if (w && Math.abs(w - lastW) >= 1) { lastW = w; invoke('set_dock_width', { width: w }); }
-}).observe(dock);
-
 invoke('get_settings').then(s => {
   S = s;
-  const root = document.documentElement.style;
-  root.setProperty('--icon', s.icon_size + 'px');
-  root.setProperty('--dock-radius', s.corner_radius + 'px');
+  const root = document.documentElement;
+  root.className = s.theme === 'light' ? 'light' : 'dark';
+  root.style.setProperty('--icon', s.icon_size + 'px');
+  root.style.setProperty('--dock-radius', s.corner_radius + 'px');
   const [r, g, b, a] = s.tint;
-  if (s.blur === 'blur') root.setProperty('--glass', `rgba(${r},${g},${b},${(a / 255).toFixed(2)})`);
-  if (s.blur === 'none') root.setProperty('--glass', `rgba(${r},${g},${b},.94)`);
+  if (s.blur === 'blur' || s.blur === 'none') root.style.setProperty('--glass', `rgba(${r},${g},${b},${s.blur === 'none' ? .9 : (a / 255).toFixed(2)})`);
   clock.hidden = $('sep-clock').hidden = !s.show_clock;
+  restCenters = null; kick();
 });
 invoke('get_dock').then(render);
 listen('dock-changed', e => render(e.payload));

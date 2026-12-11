@@ -4,8 +4,10 @@ Shell de bureau translucide pour Windows 10/11, en Rust + Tauri v2 : un dock qui
 Aucun npm requis. Inspiré des shells open source Cairo Shell, RetroBar / ManagedShell et Seelen UI.
 
 ## Ce que fait GlassDock
-- **Dock façon macOS** : grandes icônes en carré arrondi, point sous les applis ouvertes, séparateurs,
+- **Dock façon macOS** : **grossissement des icônes sous la souris** (la barre s'élargit), **étiquette** du nom
+  au survol, verre clair ou sombre selon le thème Windows, point sous les applis ouvertes, séparateurs,
   lanceur à gauche, **fenêtres réduites en vignettes** à droite, **corbeille** (pleine / vide, vider).
+- **Tirer une icône hors du dock** la retire (avec le petit « pouf »).
 - **Icônes de [macosicons.com](https://macosicons.com)** (avec votre clé API gratuite), sinon icônes Windows
   posées sur une plaque. Vos propres PNG passent avant tout (dossier `icons`).
 - **Animation génie** à la réduction et à la restauration des fenêtres, comme sur macOS.
@@ -42,7 +44,7 @@ Fichier `%APPDATA%\dev.glassdock.app\settings.json` (s'ouvre depuis le menu Glas
 | `reserve_space` | `true` | Les fenêtres maximisées ne passent pas sous le dock |
 | `hide_on_fullscreen` | `true` | Cacher le dock en plein écran |
 | `blur` | `"acrylic"` | `"acrylic"`, `"blur"` (plus léger) ou `"none"` |
-| `tint` | `[28, 30, 38, 110]` | Teinte du verre `[r, g, b, alpha]` — alpha plus bas = plus transparent |
+| `tint` | `[28, 30, 38, 110]` | Teinte du verre `[r, g, b, alpha]` si `theme` vaut `"custom"` |
 | `bottom_margin` | `6` | Espace sous le dock (px) |
 | `hotkey` | `"Alt+Space"` | Raccourci du lanceur |
 | `icon_size` | `52` | Taille des icônes (px) |
@@ -52,6 +54,9 @@ Fichier `%APPDATA%\dev.glassdock.app\settings.json` (s'ouvre depuis le menu Glas
 | `icon_queries` | `{}` | Nom à chercher pour un exe, ex. `{"code": "Visual Studio Code"}` |
 | `genie` | `true` | Animation génie (coupe l'animation de réduction de Windows pendant que GlassDock tourne) |
 | `genie_ms` | `560` | Durée de l'animation génie (ms) |
+| `magnification` | `true` | Grossissement des icônes sous la souris |
+| `magnify_scale` | `1.75` | Taille max d'une icône grossie (× `icon_size`) |
+| `theme` | `"auto"` | `"auto"` (suit Windows), `"light"`, `"dark"`, ou `"custom"` pour utiliser `tint` |
 | `show_minimized` / `show_trash` / `show_clock` | `true` | Vignettes des fenêtres réduites / corbeille / horloge |
 
 Les épingles sont dans `pinned.json`, dans le même dossier.
