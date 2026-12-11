@@ -4,6 +4,7 @@
 <div class="dock" id="dock">
   <div class="apps" id="apps"></div>
   <div class="sep" id="sep-min"></div>
+  <div class="apps" id="folders"></div>
   <div class="apps" id="mins"></div>
   <button class="tile" id="trash"><span class="ic"></span></button>
   <div class="sep" id="sep-clock"></div>
@@ -12,10 +13,10 @@
 <script>
 const { invoke } = window.__TAURI__.core, { listen, emitTo } = window.__TAURI__.event;
 const $ = id => document.getElementById(id);
-const dock = $('dock'), apps = $('apps'), mins = $('mins'), label = $('label');
-const els = new Map(), minEls = new Map();
+const dock = $('dock'), apps = $('apps'), mins = $('mins'), folders = $('folders'), label = $('label');
+const els = new Map(), minEls = new Map(), folderEls = new Map();
 let S = { genie: true, genie_ms: 560, icon_size: 52, magnification: true, magnify_scale: 1.75, show_clock: true };
-let state = { apps: [], minimized: [], trash: null, launchpad: {} };
+let state = { apps: [], folders: [], minimized: [], trash: null, launchpad: {} };
 
 document.addEventListener('contextmenu', e => e.preventDefault());
 document.addEventListener('mousedown', e => { if (e.button === 1) e.preventDefault(); }); // pas d'autoscroll
@@ -177,6 +178,23 @@ function render(st) {
     if (apps.children[i + 1] !== b) apps.insertBefore(b, apps.children[i + 1] || null);
   });
 
+  // Dossiers (Téléchargements…) : clic = éléments récents, clic droit = + « Retirer du Dock »
+  const fl = st.folders || [];
+  const keepF = new Set(fl.map(f => f.id));
+  for (const [id, el] of folderEls) if (!keepF.has(id)) { el.remove(); folderEls.delete(id); }
+  fl.forEach((f, i) => {
+    let b = folderEls.get(f.id);
+    if (!b) {
+      b = makeTile('folder');
+      b.onclick = () => invoke('folder_menu', { id: f.id, more: false });
+      b.oncontextmenu = e => { e.stopPropagation(); invoke('folder_menu', { id: f.id, more: true }); };
+      folderEls.set(f.id, b);
+    }
+    b._label = f.name;
+    setIcon(b.querySelector('.ic'), f.icon, f.name);
+    if (folders.children[i] !== b) folders.insertBefore(b, folders.children[i] || null);
+  });
+
   const keepMin = new Set(st.minimized.map(m => m.hwnd));
   for (const [h, el] of minEls) if (!keepMin.has(h)) { el.remove(); minEls.delete(h); }
   st.minimized.forEach((m, i) => {
@@ -190,7 +208,7 @@ function render(st) {
     setIcon(trash.querySelector('.ic'), st.trash.icon, 'Corbeille', TRASH_SVG(st.trash.full));
     trash._label = 'Corbeille';
   }
-  $('sep-min').hidden = !st.trash && !st.minimized.length;
+  $('sep-min').hidden = !st.trash && !st.minimized.length && !fl.length;
   restCenters = null;
   kick();
 }

@@ -35,6 +35,8 @@ body.dockpage{position:relative;height:100vh;overflow:hidden}
 /* Icône Windows posée sur une plaque teintée de sa couleur dominante. */
 .ic.plate{background:linear-gradient(180deg,#fbfbfd,#e2e4ea);box-shadow:inset 0 0 0 .5px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.8)}
 .ic.plate img{width:64%;height:64%}
+.tile.folder .ic.plate{background:none!important;box-shadow:none}
+.tile.folder .ic.plate img{width:100%;height:100%}
 .ic.letter{font-size:calc(var(--s) * .46);font-weight:600;color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.3)}
 .tile:active .ic{filter:brightness(.55) drop-shadow(0 1px 2px rgba(0,0,0,.3));transition:none}
 .tile .dot{position:absolute;bottom:-7px;left:50%;width:4px;height:4px;margin-left:-2px;border-radius:50%;

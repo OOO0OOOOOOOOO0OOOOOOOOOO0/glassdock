@@ -8,6 +8,13 @@ Aucun npm requis. Inspiré des shells open source Cairo Shell, RetroBar / Manage
   au survol, verre clair ou sombre selon le thème Windows, point sous les applis ouvertes, séparateurs,
   lanceur à gauche, **fenêtres réduites en vignettes** à droite, **corbeille** (pleine / vide, vider).
 - **Tirer une icône hors du dock** la retire (avec le petit « pouf »).
+- **Dossier Téléchargements** dans le dock (et vos propres dossiers : menu GlassDock → « Ajouter un dossier
+  au Dock… ») : un clic affiche les éléments les plus récents, comme une pile macOS.
+- **Menu d'une appli façon macOS** : Options ▸ (Garder dans le Dock, Ouvrir à l'ouverture de session,
+  Afficher dans l'Explorateur, Changer l'icône… / Rétablir), Nouvelle fenêtre, Afficher toutes les fenêtres,
+  Masquer, Quitter.
+- Clic sur une appli ouverte en arrière-plan : **toutes ses fenêtres** reviennent devant.
+- Premier lancement : le dock reprend les **applis épinglées à votre barre des tâches** Windows.
 - **Icônes de [macosicons.com](https://macosicons.com)** (avec votre clé API gratuite), sinon icônes Windows
   posées sur une plaque. Vos propres PNG passent avant tout (dossier `icons`).
 - **Animation génie** à la réduction et à la restauration des fenêtres, comme sur macOS.

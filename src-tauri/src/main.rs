@@ -5,6 +5,7 @@ mod genie;
 mod glass;
 mod icons;
 mod macicons;
+mod places;
 mod shell;
 mod tasks;
 mod win;
@@ -22,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     AppHandle, Emitter, Manager, RunEvent, State, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -232,9 +233,18 @@ struct TrashItem {
     icon: Icon,
 }
 
+/// Dossier du dock (Téléchargements, dossiers perso) : clic = éléments récents.
+#[derive(Serialize, Clone, PartialEq)]
+struct FolderItem {
+    id: String,
+    name: String,
+    icon: Icon,
+}
+
 #[derive(Serialize, Clone, PartialEq, Default)]
 struct DockState {
     apps: Vec<DockItem>,
+    folders: Vec<FolderItem>,
     minimized: Vec<MinItem>,
     trash: Option<TrashItem>,
     launchpad: Icon,
@@ -279,6 +289,9 @@ struct AppState {
     geo: Mutex<Geo>,
     /// Dossier d'icônes personnelles : <nom de l'exe>.png (prioritaire sur tout le reste).
     icons_dir: PathBuf,
+    /// Dossiers affichés à droite du dock (« downloads » ou chemins), dans folders.json.
+    folders: Mutex<Vec<String>>,
+    folders_store: PathBuf,
 }
 
 fn default_pinned() -> Vec<Item> {
@@ -292,6 +305,38 @@ fn default_pinned() -> Vec<Item> {
     .iter()
     .map(|(n, p)| Item { name: n.to_string(), path: p.to_string(), kind: "app".into(), exe: None })
     .collect()
+}
+
+/// Première ouverture : on reprend les applis épinglées à la barre des tâches Windows,
+/// avec l'Explorateur toujours en premier (comme le Finder sur macOS).
+fn first_run_pins() -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    let mut stems: Vec<String> = Vec::new();
+    for p in places::taskbar_pins() {
+        let it = Item {
+            name: p.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            path: p.to_string_lossy().to_string(),
+            kind: "app".into(),
+            exe: None,
+        };
+        let st = pinned_stem(&it);
+        if !st.is_empty() && !stems.contains(&st) {
+            stems.push(st);
+            out.push(it);
+        }
+    }
+    if out.is_empty() {
+        return default_pinned();
+    }
+    match stems.iter().position(|s| s == "explorer") {
+        Some(0) => {}
+        Some(i) => {
+            let e = out.remove(i);
+            out.insert(0, e);
+        }
+        None => out.insert(0, default_pinned().remove(0)),
+    }
+    out
 }
 
 fn windir() -> String {
@@ -526,7 +571,26 @@ fn build_snapshot(s: &AppState) -> DockState {
         TrashItem { full, icon: resolve_icon(s, stem, None, || icons::stock_icon_url(stock)) }
     });
     let launchpad = resolve_icon(s, "__launchpad", None, || None);
-    DockState { apps: out, minimized, trash, launchpad }
+    let folders = s
+        .folders
+        .lock()
+        .unwrap()
+        .clone()
+        .into_iter()
+        .filter_map(|spec| {
+            let path = places::resolve_folder(&spec)?;
+            let name = if spec.eq_ignore_ascii_case("downloads") {
+                "Téléchargements".to_string()
+            } else {
+                path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| spec.clone())
+            };
+            let key = if spec.eq_ignore_ascii_case("downloads") { "__downloads".to_string() } else { format!("__folder_{}", win::stem_lower(&path.to_string_lossy())) };
+            let p = path.to_string_lossy().to_string();
+            let icon = resolve_icon(s, &key, None, || icons::system_icon_url(&p));
+            Some(FolderItem { id: spec, name, icon })
+        })
+        .collect();
+    DockState { apps: out, folders, minimized, trash, launchpad }
 }
 
 fn find_item(s: &AppState, id: &str) -> Option<DockItem> {
@@ -876,6 +940,14 @@ fn activate_item(s: State<AppState>, id: String) -> Option<isize> {
         return None;
     }
     let last = s.live.lock().unwrap().last_fg;
+    let visible: Vec<isize> = it.windows.iter().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
+    if !it.active && visible.len() > 1 {
+        // Comme macOS : toutes les fenêtres de l'appli passent devant, la plus récente en dernier.
+        s.live.lock().unwrap().last_fg = visible[0];
+        s.dirty.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || visible.iter().rev().for_each(|h| tasks::activate(*h)));
+        return None;
+    }
     let target = if it.windows.len() == 1 {
         let w = &it.windows[0];
         if w.hwnd == last && !w.minimized {
@@ -994,33 +1066,110 @@ fn item_menu(app: AppHandle, s: State<AppState>, id: String) -> Result<(), Strin
     if !it.windows.is_empty() {
         menu.append(&PredefinedMenuItem::separator(&app).map_err(e)?).map_err(e)?;
     }
-    let open = if it.windows.is_empty() { "Ouvrir" } else { "Nouvelle fenêtre" };
-    menu.append(&MenuItem::with_id(&app, format!("new:{}", it.id), open, true, None::<&str>).map_err(e)?).map_err(e)?;
-    let (pid, plabel) = if it.pinned {
-        (format!("unpin:{}", it.launch), "Désépingler du dock")
+    // Options ▸ (comme le menu Options du dock macOS)
+    let target = reveal_target(&it);
+    let login_ok = !it.launch.to_lowercase().starts_with("ms-settings:");
+    let keep = CheckMenuItem::with_id(
+        &app,
+        if it.pinned { format!("unpin:{}", it.launch) } else { format!("pin:{}", it.id) },
+        "Garder dans le Dock",
+        true,
+        it.pinned,
+        None::<&str>,
+    )
+    .map_err(e)?;
+    let login = CheckMenuItem::with_id(
+        &app,
+        format!("login:{}", it.id),
+        "Ouvrir à l'ouverture de session",
+        login_ok,
+        login_ok && places::opens_at_login(&it.name),
+        None::<&str>,
+    )
+    .map_err(e)?;
+    let reveal = MenuItem::with_id(&app, format!("reveal:{}", it.id), "Afficher dans l'Explorateur", target.is_some(), None::<&str>)
+        .map_err(e)?;
+    let change = MenuItem::with_id(&app, format!("icon:{}", it.id), "Changer l'icône…", true, None::<&str>).map_err(e)?;
+    let custom = s.icons_dir.join(format!("{}.png", item_stem(&s, &it))).is_file();
+    let reset = MenuItem::with_id(&app, format!("iconreset:{}", it.id), "Rétablir l'icône d'origine", custom, None::<&str>)
+        .map_err(e)?;
+    let sep = PredefinedMenuItem::separator(&app).map_err(e)?;
+    let opts = Submenu::with_items(&app, "Options", true, &[&keep, &login, &sep, &reveal, &change, &reset]).map_err(e)?;
+    menu.append(&opts).map_err(e)?;
+    menu.append(&PredefinedMenuItem::separator(&app).map_err(e)?).map_err(e)?;
+    if it.windows.is_empty() {
+        menu.append(&MenuItem::with_id(&app, format!("new:{}", it.id), "Ouvrir", true, None::<&str>).map_err(e)?).map_err(e)?;
     } else {
-        (format!("pin:{}", it.id), "Épingler au dock")
-    };
-    menu.append(&MenuItem::with_id(&app, pid, plabel, true, None::<&str>).map_err(e)?).map_err(e)?;
-    match it.windows.len() {
-        0 => {}
-        1 => menu
-            .append(
-                &MenuItem::with_id(&app, format!("close:{}", it.windows[0].hwnd), "Fermer la fenêtre", true, None::<&str>)
-                    .map_err(e)?,
-            )
-            .map_err(e)?,
-        _ => menu
-            .append(
-                &MenuItem::with_id(&app, format!("closeall:{}", it.id), "Fermer toutes les fenêtres", true, None::<&str>)
-                    .map_err(e)?,
-            )
-            .map_err(e)?,
+        for (id, label) in [
+            (format!("new:{}", it.id), "Nouvelle fenêtre"),
+            (format!("showall:{}", it.id), "Afficher toutes les fenêtres"),
+            (format!("hide:{}", it.id), "Masquer"),
+            (format!("closeall:{}", it.id), "Quitter"),
+        ] {
+            menu.append(&MenuItem::with_id(&app, id, label, true, None::<&str>).map_err(e)?).map_err(e)?;
+        }
     }
     // Attribution exigée par macOSicons : créateur de l'icône + source.
     if let Some(c) = &it.icon.credit {
         menu.append(&PredefinedMenuItem::separator(&app).map_err(e)?).map_err(e)?;
         menu.append(&MenuItem::with_id(&app, "noop:", menu_label(c), false, None::<&str>).map_err(e)?).map_err(e)?;
+    }
+    if let Some(d) = app.get_webview_window("dock") {
+        d.popup_menu(&menu).map_err(e)?;
+    }
+    Ok(())
+}
+
+/// Nom utilisé pour l'icône perso (<dossier d'icônes>/<nom>.png).
+fn item_stem(s: &AppState, it: &DockItem) -> String {
+    match it.id.strip_prefix("pin:") {
+        Some(path) => s.pin_stems.lock().unwrap().get(path).cloned().unwrap_or_else(|| win::stem_lower(&it.launch)),
+        None => win::stem_lower(&it.launch),
+    }
+}
+
+/// Fichier à montrer dans l'Explorateur (cible du raccourci si c'en est un).
+fn reveal_target(it: &DockItem) -> Option<String> {
+    let l = it.launch.to_lowercase();
+    if l.ends_with(".lnk") {
+        return icons::lnk_target(&it.launch).filter(|t| Path::new(t).exists()).or(Some(it.launch.clone()));
+    }
+    let p = win::resolve_path(&it.launch).unwrap_or_else(|| it.launch.clone());
+    Path::new(&p).exists().then_some(p)
+}
+
+fn save_folders(s: &AppState) {
+    let f = s.folders.lock().unwrap();
+    let _ = fs::write(&s.folders_store, serde_json::to_string_pretty(&*f).unwrap_or_default());
+    drop(f);
+    s.dirty.store(true, Ordering::SeqCst);
+}
+
+/// Clic sur un dossier du dock : ses éléments les plus récents, comme une pile macOS.
+#[tauri::command]
+fn folder_menu(app: AppHandle, id: String, more: bool) -> Result<(), String> {
+    let Some(dir) = places::resolve_folder(&id) else { return Ok(()) };
+    let e = |e: tauri::Error| e.to_string();
+    let menu = Menu::new(&app).map_err(e)?;
+    let items = places::recent_items(&dir, 15);
+    if items.is_empty() {
+        menu.append(&MenuItem::with_id(&app, "noop:", "Dossier vide", false, None::<&str>).map_err(e)?).map_err(e)?;
+    }
+    for p in items {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        menu.append(
+            &MenuItem::with_id(&app, format!("open:{}", p.display()), menu_label(&name), true, None::<&str>).map_err(e)?,
+        )
+        .map_err(e)?;
+    }
+    menu.append(&PredefinedMenuItem::separator(&app).map_err(e)?).map_err(e)?;
+    menu.append(
+        &MenuItem::with_id(&app, format!("open:{}", dir.display()), "Ouvrir dans l'Explorateur", true, None::<&str>).map_err(e)?,
+    )
+    .map_err(e)?;
+    if more {
+        menu.append(&MenuItem::with_id(&app, format!("unfolder:{id}"), "Retirer du Dock", true, None::<&str>).map_err(e)?)
+            .map_err(e)?;
     }
     if let Some(d) = app.get_webview_window("dock") {
         d.popup_menu(&menu).map_err(e)?;
@@ -1036,6 +1185,7 @@ fn glassdock_menu(app: &AppHandle) -> tauri::Result<()> {
     menu.append(&MenuItem::with_id(app, "gd:taskmgr", "Gestionnaire des tâches", true, None::<&str>)?)?;
     menu.append(&MenuItem::with_id(app, "gd:taskbar", tb, true, None::<&str>)?)?;
     menu.append(&MenuItem::with_id(app, "gd:settings", "Réglages de GlassDock…", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(app, "gd:addfolder", "Ajouter un dossier au Dock…", true, None::<&str>)?)?;
     menu.append(&MenuItem::with_id(app, "gd:icons", "Dossier d'icônes perso…", true, None::<&str>)?)?;
     if !macicons::enabled() {
         menu.append(&MenuItem::with_id(app, "gd:macosicons", "Obtenir une clé macOSicons (gratuite)…", true, None::<&str>)?)?;
@@ -1078,6 +1228,53 @@ fn on_menu(app: &AppHandle, id: &str) {
             }
         }
         "unpin" => do_unpin(&s, arg),
+        "open" => shell_open(arg.to_string(), None),
+        "unfolder" => {
+            s.folders.lock().unwrap().retain(|f| f != arg);
+            save_folders(&s);
+        }
+        "showall" => {
+            if let Some(it) = find_item(&s, arg) {
+                let hs: Vec<isize> = it.windows.iter().map(|w| w.hwnd).collect();
+                std::thread::spawn(move || hs.iter().rev().for_each(|h| tasks::activate(*h)));
+            }
+        }
+        "hide" => {
+            if let Some(it) = find_item(&s, arg) {
+                it.windows.iter().filter(|w| !w.minimized).for_each(|w| tasks::minimize(w.hwnd));
+            }
+        }
+        "login" => {
+            if let Some(it) = find_item(&s, arg) {
+                let on = !places::opens_at_login(&it.name);
+                let target = reveal_target(&it).unwrap_or(it.launch.clone());
+                places::set_open_at_login(&it.name, &target, on);
+            }
+        }
+        "reveal" => {
+            if let Some(t) = find_item(&s, arg).as_ref().and_then(reveal_target) {
+                shell_open("explorer.exe".into(), Some(format!("/select,\"{t}\"")));
+            }
+        }
+        "icon" => {
+            if let Some(it) = find_item(&s, arg) {
+                let dest = s.icons_dir.join(format!("{}.png", item_stem(&s, &it)));
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let Some(src) = places::pick(None, false, &format!("Nouvelle icône pour « {} »", it.name)) else { return };
+                    let ok = fs::read(&src).map(|b| b.starts_with(b"\x89PNG")).unwrap_or(false);
+                    if ok && fs::copy(&src, &dest).is_ok() {
+                        app.state::<AppState>().dirty.store(true, Ordering::SeqCst);
+                    }
+                });
+            }
+        }
+        "iconreset" => {
+            if let Some(it) = find_item(&s, arg) {
+                let _ = fs::remove_file(s.icons_dir.join(format!("{}.png", item_stem(&s, &it))));
+                s.dirty.store(true, Ordering::SeqCst);
+            }
+        }
         "trash" => match arg {
             "open" => shell_open("shell:RecycleBinFolder".into(), None),
             "empty" => {
@@ -1088,6 +1285,22 @@ fn on_menu(app: &AppHandle, id: &str) {
         },
         "gd" => match arg {
             "launcher" => toggle_launcher(app),
+            "addfolder" => {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let Some(dir) = places::pick(None, true, "Dossier à ajouter au Dock") else { return };
+                    let s = app.state::<AppState>();
+                    let spec = dir.to_string_lossy().to_string();
+                    {
+                        let mut f = s.folders.lock().unwrap();
+                        if f.iter().any(|x| x.eq_ignore_ascii_case(&spec)) {
+                            return;
+                        }
+                        f.push(spec);
+                    }
+                    save_folders(&s);
+                });
+            }
             "start" => shell::send_combo(&[shell::VK_LWIN]),
             "icons" => {
                 let _ = fs::create_dir_all(&s.icons_dir);
@@ -1369,7 +1582,12 @@ fn main() {
             let pinned: Vec<Item> = fs::read_to_string(&store)
                 .ok()
                 .and_then(|t| serde_json::from_str(&t).ok())
-                .unwrap_or_else(default_pinned);
+                .unwrap_or_else(first_run_pins);
+            let folders_store = dir.join("folders.json");
+            let folders: Vec<String> = fs::read_to_string(&folders_store)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_else(|| vec!["downloads".into()]);
             let est_width = (pinned.len() as f64 + 4.0) * (settings.icon_size + 8.0) + 100.0;
             let mon_w = {
                 let m = shell::primary_monitor_rect();
@@ -1397,6 +1615,8 @@ fn main() {
                 bar_css: Mutex::new(((mon_w - est_width) / 2.0, est_width)),
                 geo: Mutex::new(Geo::default()),
                 icons_dir,
+                folders: Mutex::new(folders),
+                folders_store,
             });
 
             if settings.hide_windows_taskbar {
@@ -1483,6 +1703,7 @@ fn main() {
             trash_action,
             new_instance,
             item_menu,
+            folder_menu,
             shell_action,
             set_bar,
             pin,
