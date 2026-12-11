@@ -351,7 +351,13 @@ function enableDrag(b) {
   b.addEventListener('pointercancel', end);
 }
 
-invoke('get_settings').then(s => {
+// Au démarrage, la page peut appeler Rust avant qu'il soit prêt : on réessaie.
+async function boot(cmd, apply) {
+  for (let i = 0; i < 200; i++) {
+    try { return apply(await invoke(cmd)); } catch { await new Promise(r => setTimeout(r, 100)); }
+  }
+}
+function applySettings(s) {
   S = s;
   const root = document.documentElement;
   root.className = s.theme === 'light' ? 'light' : 'dark';
@@ -361,7 +367,8 @@ invoke('get_settings').then(s => {
   if (s.blur === 'blur' || s.blur === 'none') root.style.setProperty('--glass', `rgba(${r},${g},${b},${s.blur === 'none' ? .9 : (a / 255).toFixed(2)})`);
   clock.hidden = $('sep-clock').hidden = !s.show_clock;
   restCenters = null; kick();
-});
-invoke('get_dock').then(render);
+}
+boot('get_settings', applySettings);
+boot('get_dock', render);
 listen('dock-changed', e => render(e.payload));
 </script></body></html>

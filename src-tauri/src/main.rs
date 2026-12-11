@@ -567,11 +567,21 @@ fn activate_window(s: &AppState, h: isize) {
 
 // ---------------------------------------------------------------- Placement du dock
 
-/// Rectangle relatif au moniteur principal (pixels physiques) : c'est le repère de la fenêtre fx.
+/// Rectangle relatif à la fenêtre fx (pixels physiques) : c'est le repère où le génie est dessiné.
 fn rel(r: RECT) -> [i32; 4] {
-    let m = shell::primary_monitor_rect();
-    [r.left - m.left, r.top - m.top, r.right - m.left, r.bottom - m.top]
+    let mut o = shell::primary_monitor_rect();
+    if let Some(s) = APP.get().map(|a| a.state::<AppState>()) {
+        let fx = win::hwnd(s.fx_hwnd.load(Ordering::SeqCst));
+        if !fx.is_invalid() {
+            unsafe {
+                let _ = GetWindowRect(fx, &mut o);
+            }
+        }
+    }
+    [r.left - o.left, r.top - o.top, r.right - o.left, r.bottom - o.top]
 }
+
+static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
 fn dock_rect(s: &AppState) -> [i32; 4] {
     let mut r = RECT::default();
@@ -1350,6 +1360,7 @@ fn main() {
             .unwrap()
         })
         .setup(|app| {
+            let _ = APP.set(app.handle().clone());
             let dir = app.path().app_config_dir()?;
             fs::create_dir_all(&dir)?;
             let settings_path = dir.join("settings.json");
