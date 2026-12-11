@@ -1,0 +1,249 @@
+//! Icônes réelles des applis (exe, raccourcis .lnk, dossiers, fichiers) en PNG data-URL,
+//! nom lisible des exécutables, et cible des raccourcis.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::Mutex;
+use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Graphics::Gdi::{
+    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, FILE_FLAGS_AND_ATTRIBUTES,
+};
+use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SHGetFileInfoW, SHGetImageList, ShellLink, SHFILEINFOW, SHGFI_SYSICONINDEX, SHIL_EXTRALARGE,
+    SHIL_JUMBO,
+};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+
+use crate::win::{ensure_com, resolve_path, wide};
+
+static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+static NAMES: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+
+/// Icône d'un chemin, mise en cache. `None` si introuvable.
+pub fn icon_for(path: &str) -> Option<String> {
+    let key = path.to_lowercase();
+    if let Some(v) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+        return v.clone();
+    }
+    ensure_com();
+    let full = resolve_path(path).unwrap_or_else(|| path.to_string());
+    let v = extract(&full)
+        .and_then(|(w, h, px)| encode_png(w, h, &px))
+        .map(|png| format!("data:image/png;base64,{}", b64(&png)));
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, v.clone());
+    v
+}
+
+fn extract(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let wp = wide(path);
+    let mut info = SHFILEINFOW::default();
+    let r = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wp.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX,
+        )
+    };
+    if r == 0 {
+        return None;
+    }
+    // 256 px si l'icône existe vraiment en grand, sinon 48 px (sinon : petite icône perdue dans un carré vide).
+    if let Some(big) = from_image_list(SHIL_JUMBO as i32, info.iIcon) {
+        if big.0 == 256 && !fits_in(&big.2, 256, 48) {
+            return Some((64, 64, downscale(&big.2, 256, 4)));
+        }
+    }
+    from_image_list(SHIL_EXTRALARGE as i32, info.iIcon)
+}
+
+fn from_image_list(list: i32, index: i32) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let il: IImageList = SHGetImageList(list).ok()?;
+        let hicon = il.GetIcon(index, ILD_TRANSPARENT.0 as u32).ok()?;
+        let r = hicon_to_rgba(hicon);
+        let _ = DestroyIcon(hicon);
+        r
+    }
+}
+
+fn dib_bits(hdc: windows::Win32::Graphics::Gdi::HDC, bmp: HBITMAP, w: i32, h: i32) -> Vec<u8> {
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // de haut en bas
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    unsafe {
+        GetDIBits(hdc, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
+    }
+    px
+}
+
+unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
+    let mut ii = ICONINFO::default();
+    GetIconInfo(hicon, &mut ii).ok()?;
+    let (color, mask) = (ii.hbmColor, ii.hbmMask);
+    let cleanup = || {
+        let _ = DeleteObject(HGDIOBJ(color.0));
+        let _ = DeleteObject(HGDIOBJ(mask.0));
+    };
+    if color.is_invalid() {
+        cleanup();
+        return None;
+    }
+    let mut bm = BITMAP::default();
+    GetObjectW(HGDIOBJ(color.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void));
+    let (w, h) = (bm.bmWidth, bm.bmHeight);
+    if w <= 0 || h <= 0 {
+        cleanup();
+        return None;
+    }
+    let hdc = GetDC(None);
+    let mut px = dib_bits(hdc, color, w, h);
+    // Vieilles icônes sans canal alpha : la transparence est dans le masque.
+    if !px.chunks(4).any(|p| p[3] != 0) {
+        let m = dib_bits(hdc, mask, w, h);
+        for (p, mp) in px.chunks_mut(4).zip(m.chunks(4)) {
+            p[3] = if mp[0] == 0 { 255 } else { 0 };
+        }
+    }
+    ReleaseDC(None, hdc);
+    cleanup();
+    for p in px.chunks_mut(4) {
+        p.swap(0, 2); // BGRA -> RGBA
+    }
+    Some((w as u32, h as u32, px))
+}
+
+fn fits_in(px: &[u8], size: usize, limit: usize) -> bool {
+    for y in 0..size {
+        for x in 0..size {
+            if (x >= limit || y >= limit) && px[(y * size + x) * 4 + 3] != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn downscale(src: &[u8], size: usize, f: usize) -> Vec<u8> {
+    let d = size / f;
+    let mut out = vec![0u8; d * d * 4];
+    for y in 0..d {
+        for x in 0..d {
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for yy in 0..f {
+                for xx in 0..f {
+                    let i = ((y * f + yy) * size + x * f + xx) * 4;
+                    let pa = src[i + 3] as u32;
+                    r += src[i] as u32 * pa;
+                    g += src[i + 1] as u32 * pa;
+                    b += src[i + 2] as u32 * pa;
+                    a += pa;
+                }
+            }
+            let o = (y * d + x) * 4;
+            if a > 0 {
+                out[o] = (r / a) as u8;
+                out[o + 1] = (g / a) as u8;
+                out[o + 2] = (b / a) as u8;
+            }
+            out[o + 3] = (a / (f * f) as u32) as u8;
+        }
+    }
+    out
+}
+
+fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().ok()?;
+        wr.write_image_data(rgba).ok()?;
+    }
+    Some(out)
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        s.push(T[(n >> 18 & 63) as usize] as char);
+        s.push(T[(n >> 12 & 63) as usize] as char);
+        s.push(if c.len() > 1 { T[(n >> 6 & 63) as usize] as char } else { '=' });
+        s.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    s
+}
+
+/// "Google Chrome" plutôt que "chrome" (FileDescription de l'exécutable).
+pub fn display_name(exe: &str) -> Option<String> {
+    let key = exe.to_lowercase();
+    if let Some(v) = NAMES.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+        return v.clone();
+    }
+    let v = file_description(exe);
+    NAMES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, v.clone());
+    v
+}
+
+fn file_description(exe: &str) -> Option<String> {
+    unsafe {
+        let wp = wide(exe);
+        let size = GetFileVersionInfoSizeW(PCWSTR(wp.as_ptr()), None);
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        GetFileVersionInfoW(PCWSTR(wp.as_ptr()), None, size, buf.as_mut_ptr() as *mut c_void).ok()?;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if !VerQueryValueW(buf.as_ptr() as *const c_void, w!("\\VarFileInfo\\Translation"), &mut ptr, &mut len)
+            .as_bool()
+            || len < 4
+        {
+            return None;
+        }
+        let tr = ptr as *const u16;
+        let q = wide(&format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", *tr, *tr.add(1)));
+        if !VerQueryValueW(buf.as_ptr() as *const c_void, PCWSTR(q.as_ptr()), &mut ptr, &mut len).as_bool() || len == 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr as *const u16, len as usize));
+        let s = s.trim_end_matches('\0').trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+/// Cible d'un raccourci .lnk (pour reconnaître l'appli épinglée quand elle tourne).
+pub fn lnk_target(path: &str) -> Option<String> {
+    ensure_com();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let wp = wide(path);
+        file.Load(PCWSTR(wp.as_ptr()), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+    }
+}

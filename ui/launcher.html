@@ -2,21 +2,34 @@
 <body><div class="box">
   <input id="q" placeholder="Rechercher une application ou un fichier" autocomplete="off" spellcheck="false">
   <ul id="res"></ul>
-  <p class="hint">Entrée : ouvrir. Ctrl+Entrée : épingler au dock. Échap : fermer. :quit pour quitter.</p>
+  <p class="hint">Entrée : ouvrir · Ctrl+Entrée : épingler au dock · Échap : fermer · :quit pour quitter</p>
 </div>
 <script>
 const { invoke } = window.__TAURI__.core;
 const q = document.getElementById('q'), res = document.getElementById('res');
 const kinds = { app: 'Application', file: 'Fichier', folder: 'Dossier', cmd: 'Commande' };
+const icons = new Map();
+const iconOf = p => { if (!icons.has(p)) icons.set(p, invoke('get_icon', { path: p })); return icons.get(p); };
 let items = [], sel = 0, seq = 0;
+
+document.addEventListener('contextmenu', e => e.preventDefault());
+invoke('get_settings').then(s => {
+  const [r, g, b, a] = s.tint;
+  if (s.blur === 'blur') document.body.style.setProperty('--glass', `rgba(${r},${g},${b},${(a / 255).toFixed(2)})`);
+  if (s.blur === 'none') document.body.style.setProperty('--glass', `rgba(${r},${g},${b},.94)`);
+});
+
 function draw() {
   res.innerHTML = '';
   items.forEach((it, i) => {
     const li = document.createElement('li');
     li.className = i === sel ? 'on' : '';
+    const img = document.createElement('img'); img.className = 'ri'; img.alt = '';
+    if (it.kind !== 'cmd') iconOf(it.path).then(src => { if (src) img.src = src; else img.style.visibility = 'hidden'; });
+    else img.style.visibility = 'hidden';
     const n = document.createElement('span'); n.className = 'n'; n.textContent = it.name;
     const k = document.createElement('span'); k.className = 'k'; k.textContent = kinds[it.kind] || '';
-    li.append(n, k);
+    li.append(img, n, k);
     li.onclick = () => invoke('launch', { path: it.path });
     res.append(li);
   });
@@ -33,7 +46,7 @@ q.addEventListener('keydown', e => {
   else if (e.key === 'ArrowUp') { sel = Math.max(sel - 1, 0); draw(); e.preventDefault(); }
   else if (e.key === 'Escape') invoke('hide_launcher');
   else if (e.key === 'Enter' && items[sel]) {
-    if (e.ctrlKey && items[sel].kind === 'app') { invoke('pin', { item: items[sel] }); invoke('hide_launcher'); }
+    if (e.ctrlKey && items[sel].kind !== 'cmd') { invoke('pin', { item: items[sel] }); invoke('hide_launcher'); }
     else invoke('launch', { path: items[sel].path });
   }
 });
