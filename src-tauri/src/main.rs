@@ -313,6 +313,13 @@ fn first_run_pins() -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     let mut stems: Vec<String> = Vec::new();
     for p in places::taskbar_pins() {
+        let ps = p.to_string_lossy().to_string();
+        // Raccourci sans fichier cible (ex. « Explorateur de fichiers », applis du Store) : la cible
+        // ne permettrait pas de retrouver les fenêtres ; l'Explorateur est de toute façon ajouté plus bas.
+        let target = icons::lnk_target(&ps).filter(|t| Path::new(t).is_file());
+        if target.is_none() {
+            continue;
+        }
         let it = Item {
             name: p.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             path: p.to_string_lossy().to_string(),
