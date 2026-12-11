@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"","local":true,"windows":["dock","launcher"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"","local":true,"windows":["dock","launcher","fx","bar"],"permissions":["core:default"]}}

@@ -17,6 +17,9 @@ public static class W {
   [DllImport("user32.dll")] public static extern IntPtr FindWindow(string c, string t);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern int GetWindowRgn(IntPtr h, IntPtr r);
+  [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int a, int b, int c, int d);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindowLongPtr(IntPtr h, int i);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   public static List<string> Windows(uint pid) {
     var res = new List<string>();
@@ -24,7 +27,9 @@ public static class W {
       uint p; GetWindowThreadProcessId(h, out p);
       if (p == pid && IsWindowVisible(h)) {
         RECT r; GetWindowRect(h, out r); var c = new StringBuilder(256); GetClassName(h, c, 256);
-        res.Add(String.Format("{0} {1},{2} -> {3},{4} ({5}x{6})", c, r.L, r.T, r.R, r.B, r.R - r.L, r.B - r.T));
+        var rg = CreateRectRgn(0, 0, 0, 0); int rt = GetWindowRgn(h, rg);
+        long ex = (long)GetWindowLongPtr(h, -20);
+        res.Add(String.Format("{0} {1},{2} -> {3},{4} ({5}x{6}) region={7} exstyle=0x{8:X}", c, r.L, r.T, r.R, r.B, r.R - r.L, r.B - r.T, rt, ex));
       }
       return true;
     }, IntPtr.Zero);

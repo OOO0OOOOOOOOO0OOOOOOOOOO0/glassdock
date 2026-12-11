@@ -164,6 +164,7 @@ pub fn unregister_appbar() {
 /// Tout remettre comme avant (sortie normale, Ctrl+C, panique).
 pub fn cleanup() {
     unregister_appbar();
+    crate::genie::restore_system_animation();
     if HIDDEN.load(Ordering::SeqCst) || state_file().map_or(false, |f| f.exists()) {
         restore_taskbar();
     }
@@ -234,3 +235,46 @@ pub fn send_combo(keys: &[u16]) {
 }
 
 pub const VK_LWIN: u16 = 0x5B;
+
+// ---------- Corbeille ----------
+
+/// Nombre d'éléments dans la corbeille (tous lecteurs).
+pub fn recycle_bin_count() -> i64 {
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    unsafe {
+        if SHQueryRecycleBinW(windows::core::PCWSTR::null(), &mut info).is_ok() {
+            info.i64NumItems
+        } else {
+            0
+        }
+    }
+}
+
+/// Vide la corbeille (Windows demande confirmation).
+pub fn empty_recycle_bin(owner: HWND) {
+    use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
+    unsafe {
+        let _ = SHEmptyRecycleBinW(Some(owner), windows::core::PCWSTR::null(), 0);
+    }
+}
+
+/// Windows est-il en thème clair pour les applis ?
+pub fn system_light_theme() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut v: u32 = 0;
+    let mut size = 4u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            windows::core::w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut std::ffi::c_void),
+            Some(&mut size),
+        )
+        .is_ok()
+            && v == 1
+    }
+}

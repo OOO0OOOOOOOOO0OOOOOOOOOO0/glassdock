@@ -1,8 +1,9 @@
-//! Icônes réelles des applis (exe, raccourcis .lnk, dossiers, fichiers) en PNG data-URL,
-//! nom lisible des exécutables, et cible des raccourcis.
+//! Icônes : système (exe, .lnk, dossiers), fichiers PNG (macOSicons, icônes perso), icônes de stock
+//! (corbeille). Servies au WebView par le protocole local `gdicon` (pas de data-URL géantes à chaque mise à jour).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::Mutex;
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Graphics::Gdi::{
@@ -15,29 +16,84 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    IShellLinkW, SHGetFileInfoW, SHGetImageList, ShellLink, SHFILEINFOW, SHGFI_SYSICONINDEX, SHIL_EXTRALARGE,
-    SHIL_JUMBO,
+    IShellLinkW, SHGetFileInfoW, SHGetImageList, SHGetStockIconInfo, ShellLink, SHFILEINFOW, SHGFI_SYSICONINDEX,
+    SHGSI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO, SHSTOCKICONID, SHSTOCKICONINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
 use crate::win::{ensure_com, resolve_path, wide};
 
+/// Adresse du protocole local sous Windows (WebView2) : gdicon://… devient http://gdicon.localhost/…
+pub const URL_BASE: &str = "http://gdicon.localhost/";
+
+/// id -> octets PNG
+static STORE: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
+/// clé (chemin, stock…) -> URL (ou None si pas d'icône)
 static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 static NAMES: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 
-/// Icône d'un chemin, mise en cache. `None` si introuvable.
-pub fn icon_for(path: &str) -> Option<String> {
-    let key = path.to_lowercase();
-    if let Some(v) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+fn fnv(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn cached(key: &str, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<String> {
+    if let Some(v) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(key) {
         return v.clone();
     }
-    ensure_com();
-    let full = resolve_path(path).unwrap_or_else(|| path.to_string());
-    let v = extract(&full)
-        .and_then(|(w, h, px)| encode_png(w, h, &px))
-        .map(|png| format!("data:image/png;base64,{}", b64(&png)));
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, v.clone());
-    v
+    let url = make().map(|png| {
+        let id = fnv(key);
+        STORE.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.clone(), png);
+        format!("{URL_BASE}i/{id}.png")
+    });
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), url.clone());
+    url
+}
+
+/// Icône système d'un fichier / exe / raccourci / dossier.
+pub fn system_icon_url(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    cached(&format!("sys:{}", path.to_lowercase()), || {
+        ensure_com();
+        let full = resolve_path(path).unwrap_or_else(|| path.to_string());
+        let (w, h, px) = extract(&full)?;
+        encode_png(w, h, &px)
+    })
+}
+
+/// Icône PNG sur disque (macOSicons, dossier d'icônes perso). Rechargée si le fichier change.
+pub fn file_icon_url(path: &Path) -> Option<String> {
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    let key = format!("file:{}:{:?}", path.display(), mtime);
+    cached(&key, || std::fs::read(path).ok())
+}
+
+/// Icône de stock Windows (ex. corbeille vide / pleine).
+pub fn stock_icon_url(id: i32) -> Option<String> {
+    cached(&format!("stock:{id}"), || unsafe {
+        ensure_com();
+        let mut sii = SHSTOCKICONINFO { cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+        SHGetStockIconInfo(SHSTOCKICONID(id), SHGSI_SYSICONINDEX, &mut sii).ok()?;
+        let (w, h, px) = from_index(sii.iSysImageIndex)?;
+        encode_png(w, h, &px)
+    })
+}
+
+/// Réponse du protocole gdicon : `i/<id>.png` (icônes) ou `cap/<hwnd>` (captures de fenêtres).
+pub fn serve(path: &str) -> Option<Vec<u8>> {
+    let path = path.trim_start_matches('/');
+    if let Some(id) = path.strip_prefix("i/").and_then(|p| p.strip_suffix(".png")) {
+        return STORE.lock().unwrap().as_ref()?.get(id).cloned();
+    }
+    if let Some(h) = path.strip_prefix("cap/") {
+        return crate::capture::png(h.split('?').next()?.parse().ok()?);
+    }
+    None
 }
 
 fn extract(path: &str) -> Option<(u32, u32, Vec<u8>)> {
@@ -55,13 +111,17 @@ fn extract(path: &str) -> Option<(u32, u32, Vec<u8>)> {
     if r == 0 {
         return None;
     }
-    // 256 px si l'icône existe vraiment en grand, sinon 48 px (sinon : petite icône perdue dans un carré vide).
-    if let Some(big) = from_image_list(SHIL_JUMBO as i32, info.iIcon) {
+    from_index(info.iIcon)
+}
+
+fn from_index(index: i32) -> Option<(u32, u32, Vec<u8>)> {
+    // 256 px si l'icône existe vraiment en grand (réduite à 128), sinon 48 px.
+    if let Some(big) = from_image_list(SHIL_JUMBO as i32, index) {
         if big.0 == 256 && !fits_in(&big.2, 256, 48) {
-            return Some((64, 64, downscale(&big.2, 256, 4)));
+            return Some((128, 128, downscale(&big.2, 256, 2)));
         }
     }
-    from_image_list(SHIL_EXTRALARGE as i32, info.iIcon)
+    from_image_list(SHIL_EXTRALARGE as i32, index)
 }
 
 fn from_image_list(list: i32, index: i32) -> Option<(u32, u32, Vec<u8>)> {
@@ -179,19 +239,6 @@ fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
         wr.write_image_data(rgba).ok()?;
     }
     Some(out)
-}
-
-fn b64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        s.push(T[(n >> 18 & 63) as usize] as char);
-        s.push(T[(n >> 12 & 63) as usize] as char);
-        s.push(if c.len() > 1 { T[(n >> 6 & 63) as usize] as char } else { '=' });
-        s.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
-    }
-    s
 }
 
 /// "Google Chrome" plutôt que "chrome" (FileDescription de l'exécutable).
